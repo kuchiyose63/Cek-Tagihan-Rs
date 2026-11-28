@@ -50,7 +50,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   List<ResellerSummary> _allData = [];
   List<ResellerSummary> _filteredData = [];
-  DatabaseStats _stats = DatabaseStats(masterCount: 0, depositCount: 0, phoneCount: 0);
+  DatabaseStats _stats =
+      DatabaseStats(masterCount: 0, depositCount: 0, phoneCount: 0);
   bool _onlyOverdue7Days = false;
   bool _onlyHasDebt = false;
   bool _isLoading = true;
@@ -59,6 +60,12 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   void initState() {
     super.initState();
     _loadData();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   Future<void> _loadData() async {
@@ -151,8 +158,9 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       );
 
       Uint8List? bytes = picked.bytes;
-      if (bytes == null && picked.path != null) {
-        bytes = await File(picked.path!).readAsBytes();
+      final filePath = picked.path;
+      if (bytes == null && filePath != null) {
+        bytes = await File(filePath).readAsBytes();
       }
       if (bytes == null || bytes.isEmpty) {
         if (mounted) Navigator.pop(context);
@@ -164,7 +172,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         return;
       }
 
-      final parsedTables = BillingDbHelper.parseSpreadsheetBytes(bytes, fileName);
+      final parsedTables =
+          BillingDbHelper.parseSpreadsheetBytes(bytes, fileName);
       final sheets = parsedTables.keys.toList();
 
       if (mounted) Navigator.pop(context); // tutup loading baca
@@ -195,7 +204,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             const Icon(Icons.table_chart, color: Colors.indigo),
                             const SizedBox(width: 10),
                             Expanded(
-                              child: Text(s, style: const TextStyle(fontSize: 16)),
+                              child:
+                                  Text(s, style: const TextStyle(fontSize: 16)),
                             ),
                           ],
                         ),
@@ -205,6 +215,16 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
           ),
         );
         if (chosenSheet == null) return;
+      }
+
+      final rows = parsedTables[chosenSheet];
+      if (rows == null || rows.isEmpty) {
+        _showResultDialog(
+          'Data Kosong',
+          'Sheet "$chosenSheet" tidak berisi data.',
+          false,
+        );
+        return;
       }
 
       if (!mounted) return;
@@ -222,14 +242,16 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         ),
       );
 
-      final rows = parsedTables[chosenSheet]!;
       String msg = '';
       if (importType == 1) {
-        msg = await BillingDbHelper.instance.importMasterRsRows(rows, chosenSheet);
+        msg = await BillingDbHelper.instance
+            .importMasterRsRows(rows, chosenSheet);
       } else if (importType == 2) {
-        msg = await BillingDbHelper.instance.importDepositRows(rows, chosenSheet);
+        msg = await BillingDbHelper.instance
+            .importDepositRows(rows, chosenSheet);
       } else {
-        msg = await BillingDbHelper.instance.importPhoneRows(rows, chosenSheet);
+        msg =
+            await BillingDbHelper.instance.importPhoneRows(rows, chosenSheet);
       }
 
       if (mounted) Navigator.pop(context); // tutup loading simpan
@@ -305,7 +327,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             style: const TextStyle(
                                 fontSize: 18, fontWeight: FontWeight.bold),
                           ),
-                          Text('Upline: ${rs.kodeUpline} | Grup: ${rs.keterangan}'),
+                          Text(
+                              'Upline: ${rs.kodeUpline} | Grup: ${rs.keterangan}'),
                         ],
                       ),
                     ),
@@ -364,15 +387,18 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             const Text('Deposit Valid Terakhir:'),
-                            Text(
-                              rs.lastValidDepositDate != null
-                                  ? '${rs.lastValidDepositDate} (${rs.daysSinceLastDeposit ?? 0} hari lalu)'
-                                  : 'Belum ada data deposit',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                color: rs.isOverdue7Days
-                                    ? Colors.red.shade800
-                                    : Colors.black87,
+                            Flexible(
+                              child: Text(
+                                rs.lastValidDepositDate != null
+                                    ? '${rs.lastValidDepositDate} (${rs.daysSinceLastDeposit ?? 0} hari lalu)'
+                                    : 'Belum ada data deposit',
+                                textAlign: TextAlign.end,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: rs.isOverdue7Days
+                                      ? Colors.red.shade800
+                                      : Colors.black87,
+                                ),
                               ),
                             ),
                           ],
@@ -558,7 +584,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
               controller: _searchCtrl,
               onChanged: (_) => _applyFilter(),
               decoration: InputDecoration(
-                hintText: 'Cari Kode RS (cth: BEP1531), Nama, Upline, atau HP...',
+                hintText:
+                    'Cari Kode RS (cth: BEP1531), Nama, Upline, atau HP...',
                 prefixIcon: const Icon(Icons.search),
                 border: const OutlineInputBorder(),
                 suffixIcon: _searchCtrl.text.isNotEmpty
