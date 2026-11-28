@@ -54,24 +54,10 @@ jobs:
 
           sed -i 's/android:label="[^"]*"/android:label="Cek Tagihan RS"/g' android/app/src/main/AndroidManifest.xml
 
-          cat << 'EOF' >> android/build.gradle.kts
-
-          subprojects {
-              plugins.withId("com.android.library") {
-                  extensions.configure<com.android.build.gradle.LibraryExtension>("android") {
-                      compileSdk = 36
-                  }
-              }
-              plugins.withId("com.android.application") {
-                  extensions.configure<com.android.build.gradle.AppExtension>("android") {
-                      compileSdkVersion(36)
-                  }
-              }
-          }
-          EOF
-
-      - name: Unduh Dependensi
-        run: flutter pub get
+      - name: Unduh Dependensi & Patch SDK 36
+        run: |
+          flutter pub get
+          find /home/runner/.pub-cache -name "build.gradle*" -exec sed -i 's/compileSdkVersion 34/compileSdkVersion 36/g; s/compileSdk = 34/compileSdk = 36/g; s/compileSdkVersion 35/compileSdkVersion 36/g; s/compileSdk = 35/compileSdk = 36/g' {} +
 
       - name: Compile Release APK
         run: flutter build apk --release
@@ -79,5 +65,5 @@ jobs:
       - name: Upload File APK
         uses: actions/upload-artifact@v4
         with:
-          name: Cek-Tagihan-RS-APK
+          name: Cek-Tagihan-RS-APK 1.0
           path: build/app/outputs/flutter-apk/app-release.apk
