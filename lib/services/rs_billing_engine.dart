@@ -1332,11 +1332,13 @@ class BillingDbHelper {
 // EKSPOR REKAP FOLLOW-UP KE JPG & PDF MULTI-HALAMAN (OFFLINE)
 // ============================================================================
 class RekapExportBundle {
+  final List<Uint8List> pngPages;
   final List<Uint8List> jpegPages;
   final Uint8List pdfBytes;
   final String fileBaseName;
 
   RekapExportBundle({
+    required this.pngPages,
     required this.jpegPages,
     required this.pdfBytes,
     required this.fileBaseName,
@@ -1577,6 +1579,7 @@ class RekapExporter {
     }
 
     final int totalPages = pagesRows.length;
+    final List<Uint8List> pngPages = [];
     final List<Uint8List> jpegPages = [];
     final List<Uint8List> rawRgbPages = [];
 
@@ -1801,14 +1804,16 @@ class RekapExporter {
 
       final picture = recorder.endRecording();
       final uiImage = await picture.toImage(pageWidth, pageHeight);
+      final pngData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
       final byteData =
           await uiImage.toByteData(format: ui.ImageByteFormat.rawRgba);
       uiImage.dispose();
 
-      if (byteData == null) {
+      if (pngData == null || byteData == null) {
         throw Exception('Gagal merender gambar halaman ${pIdx + 1}.');
       }
 
+      pngPages.add(pngData.buffer.asUint8List());
       final rgbaBytes = byteData.buffer.asUint8List();
 
       final int pixelCount = pageWidth * pageHeight;
@@ -1836,6 +1841,7 @@ class RekapExporter {
     );
 
     return RekapExportBundle(
+      pngPages: pngPages,
       jpegPages: jpegPages,
       pdfBytes: pdfBytes,
       fileBaseName: _buildFileBaseName(),
@@ -2050,25 +2056,26 @@ class _DynamicJpegEncoder {
       nodes.add(MapEntry(a.key + b.key, [...a.value, ...b.value]));
     }
 
-    final int maxLen = lengths.values.reduce(math.max);
-    if (maxLen > 16) {
-      final sortedSyms = lengths.keys.toList()
-        ..sort((a, b) {
-          final cmp = (freqs[b] ?? 0).compareTo(freqs[a] ?? 0);
-          return cmp != 0 ? cmp : a.compareTo(b);
-        });
-      for (final s in sortedSyms) {
-        if ((lengths[s] ?? 0) > 16) lengths[s] = 16;
-      }
-      int kraftSum() => lengths.values
-          .fold<int>(0, (acc, len) => acc + (1 << (16 - len)));
-      while (kraftSum() > 65536) {
-        for (int i = sortedSyms.length - 1; i >= 0; i--) {
-          final s = sortedSyms[i];
-          if ((lengths[s] ?? 0) < 16) {
-            lengths[s] = (lengths[s] ?? 0) + 1;
-            break;
-          }
+    final sortedSyms = lengths.keys.toList()
+      ..sort((a, b) {
+        final cmp = (freqs[b] ?? 0).compareTo(freqs[a] ?? 0);
+        return cmp != 0 ? cmp : a.compareTo(b);
+      });
+
+    for (final s in sortedSyms) {
+      if ((lengths[s] ?? 0) > 16) lengths[s] = 16;
+    }
+
+    // Pastikan Kraft sum < 65536 sehingga codeword semua-1 (111...1) tidak pernah dipakai simbol nyata
+    int kraftSum() =>
+        lengths.values.fold<int>(0, (acc, len) => acc + (1 << (16 - len)));
+
+    while (kraftSum() >= 65536) {
+      for (int i = sortedSyms.length - 1; i >= 0; i--) {
+        final s = sortedSyms[i];
+        if ((lengths[s] ?? 0) < 16) {
+          lengths[s] = (lengths[s] ?? 0) + 1;
+          break;
         }
       }
     }
