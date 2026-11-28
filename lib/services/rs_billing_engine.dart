@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
-import 'package:excel/excel.dart';
+import 'package:archive/archive.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -126,55 +126,8 @@ class BillingDbHelper {
   }
 
   // ==========================================================================
-  // UNIVERSAL PARSER SPREADSHEET (.XLSX, .XLS HTML/TEKS OTOMAX, .CSV)
+  // UNIVERSAL PARSER SPREADSHEET (.XLSX DIRECT XML, .XLS HTML/TEKS, .CSV)
   // ==========================================================================
-  static String _extractTextSpan(dynamic span) {
-    if (span == null) return '';
-    try {
-      final text = span.text?.toString() ?? '';
-      final children = span.children as List?;
-      if (children == null || children.isEmpty) return text;
-      return text + children.map(_extractTextSpan).join();
-    } catch (_) {
-      return span.toString();
-    }
-  }
-
-  static String cellToString(Data? cell) {
-    final val = cell?.value;
-    if (val == null) return '';
-    switch (val) {
-      case TextCellValue():
-        return _extractTextSpan(val.value).trim();
-      case IntCellValue():
-        return val.value.toString();
-      case DoubleCellValue():
-        if (val.value == val.value.roundToDouble()) {
-          return val.value.round().toString();
-        }
-        return val.value.toString();
-      case BoolCellValue():
-        return val.value.toString();
-      case DateCellValue():
-        final d = val.day.toString().padLeft(2, '0');
-        final m = val.month.toString().padLeft(2, '0');
-        return '$d/$m/${val.year}';
-      case DateTimeCellValue():
-        final d = val.day.toString().padLeft(2, '0');
-        final m = val.month.toString().padLeft(2, '0');
-        final h = val.hour.toString().padLeft(2, '0');
-        final min = val.minute.toString().padLeft(2, '0');
-        return '$d/$m/${val.year} $h.$min';
-      case TimeCellValue():
-        final h = val.hour.toString().padLeft(2, '0');
-        final min = val.minute.toString().padLeft(2, '0');
-        return '$h:$min';
-      case FormulaCellValue():
-        return val.formula.trim();
-    }
-  }
-
-  /// Mengubah berbagai format spreadsheet (.xlsx, .xls HTML/TSV, .csv) menjadi Map<NamaSheet, Baris>
   static Map<String, List<List<String>>> parseSpreadsheetBytes(
     Uint8List bytes,
     String fileName,
@@ -183,27 +136,16 @@ class BillingDbHelper {
       throw Exception('File kosong (0 byte).');
     }
 
-    // 1. Cek signature ZIP (PK\x03\x04) -> Format standar .XLSX
+    // 1. Signature ZIP (PK\x03\x04) -> File .XLSX
     if (bytes.length >= 4 &&
         bytes[0] == 0x50 &&
         bytes[1] == 0x4B &&
         bytes[2] == 0x03 &&
         bytes[3] == 0x04) {
-      final workbook = Excel.decodeBytes(bytes);
-      final Map<String, List<List<String>>> result = {};
-      for (final entry in workbook.tables.entries) {
-        final rows = entry.value.rows
-            .map((r) => r.map((c) => cellToString(c)).toList())
-            .where((r) => r.any((cell) => cell.isNotEmpty))
-            .toList();
-        if (rows.isNotEmpty) {
-          result[entry.key] = rows;
-        }
-      }
-      return result;
+      return _parseXlsxDirectXml(bytes, fileName);
     }
 
-    // 2. Cek signature OLE2 (D0 CF 11 E0) -> Excel biner lama 97-2003
+    // 2. Signature OLE2 (D0 CF 11 E0) -> Excel biner lama 97-2003
     if (bytes.length >= 4 &&
         bytes[0] == 0xD0 &&
         bytes[1] == 0xCF &&
@@ -218,14 +160,13 @@ class BillingDbHelper {
     // 3. Dekode sebagai teks (ekspor .xls HTML table OtoMax, .csv, atau .tsv)
     String content = utf8.decode(bytes, allowMalformed: true);
     if (content.startsWith('\uFEFF')) {
-      content = content.substring(1); // hapus UTF-8 BOM
+      content = content.substring(1);
     }
 
     final lowerPreview = content.length > 2000
         ? content.substring(0, 2000).toLowerCase()
         : content.toLowerCase();
 
-    // 3a. Format HTML Table (.xls ekspor standar OtoMax / DevExpress)
     if (lowerPreview.contains('<table') || lowerPreview.contains('<tr')) {
       final rows = _parseHtmlTableRows(content);
       if (rows.isEmpty) {
@@ -234,12 +175,206 @@ class BillingDbHelper {
       return {'Sheet1': rows};
     }
 
-    // 3b. Format CSV / TSV / Semicolon
     final rows = _parseDelimitedTextRows(content);
     if (rows.isEmpty) {
       throw Exception('Tidak ada baris data terbaca dari file "$fileName".');
     }
     return {'Sheet1': rows};
+  }
+
+  static String _decodeXmlEntities(String input) {
+    var out = input
+        .replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&apos;', "'")
+        .replaceAll('&#39;', "'")
+        .replaceAll('&nbsp;', ' ');
+    out = out.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '', radix: 16);
+      return code != null ? String.fromCharCode(code) : '';
+    });
+    out = out.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '');
+      return code != null ? String.fromCharCode(code) : '';
+    });
+    return out;
+  }
+
+  static int _colRefToIndex(String cellRef) {
+    final letters = cellRef.replaceAll(RegExp(r'[^A-Za-z]'), '').toUpperCase();
+    if (letters.isEmpty) return -1;
+    int col = 0;
+    for (int i = 0; i < letters.length; i++) {
+      col = col * 26 + (letters.codeUnitAt(i) - 64);
+    }
+    return col - 1;
+  }
+
+  static Map<String, List<List<String>>> _parseXlsxDirectXml(
+    Uint8List bytes,
+    String fileName,
+  ) {
+    final archive = ZipDecoder().decodeBytes(bytes);
+    final Map<String, ArchiveFile> fileMap = {};
+    for (final file in archive.files) {
+      if (file.isFile) {
+        final normPath = file.name.replaceAll('\\', '/');
+        fileMap[normPath] = file;
+      }
+    }
+
+    String readEntryText(String path) {
+      final f = fileMap[path];
+      if (f == null) return '';
+      final raw = f.content as List<int>;
+      return utf8.decode(raw, allowMalformed: true);
+    }
+
+    // 1. Baca SharedStrings jika tersedia
+    final List<String> sharedStrings = [];
+    final ssXml = readEntryText('xl/sharedStrings.xml');
+    if (ssXml.isNotEmpty) {
+      final siRegex = RegExp(r'<si\b[^>]*>(.*?)</si>', dotAll: true);
+      final tRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
+      for (final siMatch in siRegex.allMatches(ssXml)) {
+        final siBody = siMatch.group(1) ?? '';
+        final buf = StringBuffer();
+        for (final tMatch in tRegex.allMatches(siBody)) {
+          buf.write(_decodeXmlEntities(tMatch.group(1) ?? ''));
+        }
+        sharedStrings.add(buf.toString().trim());
+      }
+    }
+
+    // 2. Pemetaan rId -> Target worksheet dari xl/_rels/workbook.xml.rels
+    final Map<String, String> relTargets = {};
+    final relsXml = readEntryText('xl/_rels/workbook.xml.rels');
+    if (relsXml.isNotEmpty) {
+      final relRegex = RegExp(r'<Relationship\b([^>]*)/?>', dotAll: true);
+      final idAttr = RegExp(r'\bId="([^"]+)"');
+      final targetAttr = RegExp(r'\bTarget="([^"]+)"');
+      for (final m in relRegex.allMatches(relsXml)) {
+        final attrs = m.group(1) ?? '';
+        final id = idAttr.firstMatch(attrs)?.group(1) ?? '';
+        var target = targetAttr.firstMatch(attrs)?.group(1) ?? '';
+        if (id.isNotEmpty && target.isNotEmpty) {
+          target = target.replaceAll('\\', '/');
+          if (target.startsWith('/')) {
+            target = target.substring(1);
+          } else if (!target.startsWith('xl/')) {
+            target = 'xl/$target';
+          }
+          relTargets[id] = target;
+        }
+      }
+    }
+
+    // 3. Daftar nama sheet dari xl/workbook.xml
+    final List<MapEntry<String, String>> orderedSheets = [];
+    final wbXml = readEntryText('xl/workbook.xml');
+    if (wbXml.isNotEmpty) {
+      final sheetRegex = RegExp(r'<sheet\b([^>]*)/?>', dotAll: true);
+      final nameAttr = RegExp(r'\bname="([^"]+)"');
+      final ridAttr = RegExp(r'\b(?:r:)?id="([^"]+)"');
+      for (final m in sheetRegex.allMatches(wbXml)) {
+        final attrs = m.group(1) ?? '';
+        final name = _decodeXmlEntities(nameAttr.firstMatch(attrs)?.group(1) ?? '');
+        final rid = ridAttr.firstMatch(attrs)?.group(1) ?? '';
+        final target = relTargets[rid] ?? '';
+        if (name.isNotEmpty && target.isNotEmpty && fileMap.containsKey(target)) {
+          orderedSheets.add(MapEntry(name, target));
+        }
+      }
+    }
+
+    // Fallback jika workbook.xml tidak terpetakan
+    if (orderedSheets.isEmpty) {
+      final wsKeys = fileMap.keys
+          .where((k) => k.startsWith('xl/worksheets/sheet') && k.endsWith('.xml'))
+          .toList()
+        ..sort();
+      for (int i = 0; i < wsKeys.length; i++) {
+        orderedSheets.add(MapEntry('Sheet${i + 1}', wsKeys[i]));
+      }
+    }
+
+    if (orderedSheets.isEmpty) {
+      throw Exception('Tidak ditemukan worksheet di dalam file "$fileName".');
+    }
+
+    // 4. Parse baris & sel XML setiap sheet
+    final Map<String, List<List<String>>> result = {};
+    final rowRegex = RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true);
+    final cellRegex = RegExp(r'<c\b([^>]*)>(.*?)</c>', dotAll: true);
+    final rAttrRegex = RegExp(r'\br="([^"]+)"');
+    final tAttrRegex = RegExp(r'\bt="([^"]+)"');
+    final vRegex = RegExp(r'<v\b[^>]*>(.*?)</v>', dotAll: true);
+    final inlineTRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
+
+    for (final entry in orderedSheets) {
+      final sheetXml = readEntryText(entry.value);
+      if (sheetXml.isEmpty) continue;
+
+      final List<List<String>> parsedRows = [];
+      for (final rowMatch in rowRegex.allMatches(sheetXml)) {
+        final rowBody = rowMatch.group(1) ?? '';
+        final Map<int, String> rowCells = {};
+        int fallbackCol = 0;
+
+        for (final cMatch in cellRegex.allMatches(rowBody)) {
+          final attrs = cMatch.group(1) ?? '';
+          final cBody = cMatch.group(2) ?? '';
+          final ref = rAttrRegex.firstMatch(attrs)?.group(1) ?? '';
+          final type = tAttrRegex.firstMatch(attrs)?.group(1) ?? '';
+
+          int colIdx = _colRefToIndex(ref);
+          if (colIdx < 0) colIdx = fallbackCol;
+          fallbackCol = colIdx + 1;
+
+          String val = '';
+          if (type == 's') {
+            final idxStr = vRegex.firstMatch(cBody)?.group(1)?.trim() ?? '';
+            final sIdx = int.tryParse(idxStr);
+            if (sIdx != null && sIdx >= 0 && sIdx < sharedStrings.length) {
+              val = sharedStrings[sIdx];
+            }
+          } else if (type == 'inlineStr') {
+            final buf = StringBuffer();
+            for (final tm in inlineTRegex.allMatches(cBody)) {
+              buf.write(_decodeXmlEntities(tm.group(1) ?? ''));
+            }
+            val = buf.toString().trim();
+          } else {
+            val = _decodeXmlEntities(vRegex.firstMatch(cBody)?.group(1) ?? '').trim();
+          }
+
+          rowCells[colIdx] = val;
+        }
+
+        if (rowCells.isNotEmpty) {
+          final maxCol = rowCells.keys.reduce((a, b) => a > b ? a : b);
+          final List<String> denseRow = List.generate(
+            maxCol + 1,
+            (i) => rowCells[i] ?? '',
+          );
+          if (denseRow.any((c) => c.isNotEmpty)) {
+            parsedRows.add(denseRow);
+          }
+        }
+      }
+
+      if (parsedRows.isNotEmpty) {
+        result[entry.key] = parsedRows;
+      }
+    }
+
+    if (result.isEmpty) {
+      throw Exception('Seluruh sheet di dalam "$fileName" kosong.');
+    }
+
+    return result;
   }
 
   static List<List<String>> _parseHtmlTableRows(String html) {
@@ -252,16 +387,9 @@ class BillingDbHelper {
       final trContent = trMatch.group(1) ?? '';
       final List<String> cells = [];
       for (final tdMatch in tdRegex.allMatches(trContent)) {
-        String cellText = (tdMatch.group(1) ?? '')
-            .replaceAll(tagRegex, ' ')
-            .replaceAll('&nbsp;', ' ')
-            .replaceAll('&amp;', '&')
-            .replaceAll('&lt;', '<')
-            .replaceAll('&gt;', '>')
-            .replaceAll('&quot;', '"')
-            .replaceAll('&#39;', "'")
-            .replaceAll(RegExp(r'\s+'), ' ')
-            .trim();
+        String cellText = _decodeXmlEntities(
+          (tdMatch.group(1) ?? '').replaceAll(tagRegex, ' '),
+        ).replaceAll(RegExp(r'\s+'), ' ').trim();
         cells.add(cellText);
       }
       if (cells.isNotEmpty && cells.any((c) => c.isNotEmpty)) {
@@ -275,7 +403,6 @@ class BillingDbHelper {
     final lines = text.split(RegExp(r'\r?\n')).where((l) => l.trim().isNotEmpty).toList();
     if (lines.isEmpty) return [];
 
-    // Deteksi otomatis pemisah kolom dari baris header (Tab, Titik Koma, atau Koma)
     final headerLine = lines.first;
     int tabCount = '\t'.allMatches(headerLine).length;
     int semiCount = ';'.allMatches(headerLine).length;
@@ -323,16 +450,13 @@ class BillingDbHelper {
     if (str.isEmpty) return 0;
     str = str.replaceAll(RegExp(r'[Rr][Pp]'), '').replaceAll(' ', '');
 
-    // Format desimal titik 1-2 digit di akhir (contoh: -50563375.0 atau 1500.50)
     if (RegExp(r'^-?\d+\.\d{1,2}$').hasMatch(str)) {
       return double.tryParse(str)?.round() ?? 0;
     }
-    // Format desimal koma 1-2 digit di akhir (contoh: -50563375,00)
     if (RegExp(r'^-?\d+,\d{1,2}$').hasMatch(str)) {
       return double.tryParse(str.replaceAll(',', '.'))?.round() ?? 0;
     }
 
-    // Hapus pemisah ribuan titik/koma (contoh: -50.563.375 -> -50563375)
     str = str.replaceAll('.', '').replaceAll(',', '');
     return int.tryParse(str) ?? 0;
   }
@@ -341,7 +465,6 @@ class BillingDbHelper {
     final s = raw.trim();
     if (s.isEmpty) return null;
 
-    // Jika angka serial tanggal Excel (contoh: 46352 atau 46352.85)
     final serialNum = double.tryParse(s);
     if (serialNum != null && serialNum > 30000 && serialNum < 80000) {
       return DateTime(1899, 12, 30).add(Duration(days: serialNum.floor()));
@@ -359,11 +482,9 @@ class BillingDbHelper {
         final p1 = int.tryParse(parts[1]);
         final p2 = int.tryParse(parts[2]);
         if (p0 != null && p1 != null && p2 != null) {
-          // Format YYYY-MM-DD
           if (parts[0].length == 4) {
             return DateTime(p0, p1, p2);
           }
-          // Format DD/MM/YYYY
           final fullYear = p2 < 100 ? 2000 + p2 : p2;
           return DateTime(fullYear, p1, p0);
         }
@@ -543,7 +664,7 @@ class BillingDbHelper {
       throw Exception('0 mutasi deposit terbaca dari "$sheetName".');
     }
 
-    return 'Berhasil mengimpor $totalRows mutasi deposit ($validRows deposit valid,${totalRows - validRows} ditarik/batal).';
+    return 'Berhasil mengimpor $totalRows mutasi deposit ($validRows deposit valid, ${totalRows - validRows} ditarik/batal).';
   }
 
   // ==========================================================================
