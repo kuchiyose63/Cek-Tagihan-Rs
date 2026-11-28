@@ -421,7 +421,9 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       if (!mounted) return;
       if (outputPath == null) return;
 
-      if (!outputPath.startsWith('content://')) {
+      // Pada Android & iOS, FilePicker.platform.saveFile(..., bytes: bytes)
+      // sudah langsung menyimpan isi file ke SAF Uri (/document/...).
+      if (!Platform.isAndroid && !Platform.isIOS) {
         final file = File(outputPath);
         await file.writeAsBytes(bytes);
       }
@@ -429,7 +431,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       if (!mounted) return;
       _showResultDialog(
         'Ekspor Berhasil',
-        'File "$suggestedFileName" berhasil disimpan ke penyimpanan HP.',
+        'File "$suggestedFileName" berhasil disimpan ke folder yang Anda pilih.',
         true,
       );
     } catch (e) {
@@ -561,7 +563,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                   ),
                 ),
                 Text(
-                  'Hal ${currentPageIdx + 1}/${bundle.jpegPages.length}',
+                  'Hal ${currentPageIdx + 1}/${bundle.pngPages.length}',
                   style: const TextStyle(fontSize: 13, color: Colors.indigo),
                 ),
               ],
@@ -572,21 +574,27 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    constraints: const BoxConstraints(maxHeight: 340),
+                    width: double.infinity,
                     decoration: BoxDecoration(
-                      border: Border.all(color: Colors.grey.shade300),
+                      color: Colors.white,
+                      border: Border.all(color: Colors.grey.shade400),
                       borderRadius: BorderRadius.circular(8),
                     ),
-                    child: InteractiveViewer(
-                      minScale: 0.8,
-                      maxScale: 4.0,
-                      child: Image.memory(
-                        bundle.jpegPages[currentPageIdx],
-                        fit: BoxFit.contain,
+                    clipBehavior: Clip.antiAlias,
+                    child: AspectRatio(
+                      aspectRatio:
+                          RekapExporter.pageWidth / RekapExporter.pageHeight,
+                      child: InteractiveViewer(
+                        minScale: 1.0,
+                        maxScale: 5.0,
+                        child: Image.memory(
+                          bundle.pngPages[currentPageIdx],
+                          fit: BoxFit.contain,
+                        ),
                       ),
                     ),
                   ),
-                  if (bundle.jpegPages.length > 1) ...[
+                  if (bundle.pngPages.length > 1) ...[
                     const SizedBox(height: 8),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -598,13 +606,13 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                               : null,
                         ),
                         Text(
-                          'Halaman ${currentPageIdx + 1} dari ${bundle.jpegPages.length}',
+                          'Halaman ${currentPageIdx + 1} dari ${bundle.pngPages.length}',
                           style: const TextStyle(fontSize: 12.5),
                         ),
                         IconButton(
                           icon: const Icon(Icons.chevron_right),
                           onPressed:
-                              currentPageIdx < bundle.jpegPages.length - 1
+                              currentPageIdx < bundle.pngPages.length - 1
                                   ? () =>
                                       setPreviewState(() => currentPageIdx++)
                                   : null,
@@ -1191,7 +1199,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: const Text(
-                      'Versi 1.4.0 • OtoMax Collection Tool',
+                      'Versi 1.4.1 • OtoMax Collection Tool',
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -1256,14 +1264,20 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 ),
                 const SizedBox(height: 6),
                 _buildChangelogItem(
-                  version: 'v1.4.0 (Terbaru)',
+                  version: 'v1.4.1 (Terbaru)',
                   dateLabel: 'Nov 2026',
                   isLatest: true,
                   changes: [
+                    'Perbaikan penyimpanan file JPG & PDF melalui Android Storage Access Framework (SAF).',
+                    'Perbaikan tampilan gambar Pratinjau Hasil Rekap (PNG tajam & JPEG kompatibel Galeri/WA).',
+                  ],
+                ),
+                _buildChangelogItem(
+                  version: 'v1.4.0',
+                  dateLabel: 'Nov 2026',
+                  changes: [
                     'Tambah menu Rekap Follow-Up (pilih manual RS mana saja yang masuk daftar rekap).',
                     'Tambah Ekspor Hasil Follow-Up ke format gambar JPG dan dokumen PDF multi-halaman.',
-                    'Tambah pratinjau (preview & zoom) hasil rekap sebelum disimpan ke HP.',
-                    'Tambah Changelog pada menu Tentang Aplikasi.',
                   ],
                 ),
                 _buildChangelogItem(
@@ -2935,7 +2949,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 leading:
                     const Icon(Icons.info_outline, color: Colors.blueGrey),
                 title: const Text('Tentang Aplikasi & Changelog'),
-                subtitle: const Text('v1.4.0 • Tuwuh Widadi'),
+                subtitle: const Text('v1.4.1 • Tuwuh Widadi'),
                 onTap: () => _showAboutAppDialog(fromDrawer: true),
               ),
             ],
