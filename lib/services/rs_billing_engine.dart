@@ -4,6 +4,24 @@ import 'package:archive/archive.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
+class FollowUpNote {
+  final int? id;
+  final String kodeRs;
+  final String statusFollowup;
+  final String janjiBayarDate;
+  final String catatan;
+  final String createdAt;
+
+  FollowUpNote({
+    this.id,
+    required this.kodeRs,
+    required this.statusFollowup,
+    required this.janjiBayarDate,
+    required this.catatan,
+    required this.createdAt,
+  });
+}
+
 class ResellerSummary {
   final String kode;
   final String status;
@@ -17,6 +35,7 @@ class ResellerSummary {
   final String? lastValidDepositDate;
   final int? daysSinceLastDeposit;
   final List<String> phones;
+  final FollowUpNote? latestNote;
 
   ResellerSummary({
     required this.kode,
@@ -31,6 +50,7 @@ class ResellerSummary {
     this.lastValidDepositDate,
     this.daysSinceLastDeposit,
     this.phones = const [],
+    this.latestNote,
   });
 
   /// Tagihan adalah saldo minus yang terpakai saat ini
@@ -44,6 +64,7 @@ class ResellerSummary {
 class DepositRecord {
   final int? id;
   final String kodeRs;
+  final String namaRs;
   final String tanggalRaw;
   final String tanggalIso;
   final int nominal;
@@ -53,11 +74,28 @@ class DepositRecord {
   DepositRecord({
     this.id,
     required this.kodeRs,
+    this.namaRs = '',
     required this.tanggalRaw,
     required this.tanggalIso,
     required this.nominal,
     required this.keterangan,
     required this.isValid,
+  });
+}
+
+class PhoneRecord {
+  final int? id;
+  final String kodeRs;
+  final String namaRs;
+  final String phoneNumber;
+  final String label;
+
+  PhoneRecord({
+    this.id,
+    required this.kodeRs,
+    this.namaRs = '',
+    required this.phoneNumber,
+    required this.label,
   });
 }
 
@@ -83,13 +121,18 @@ class BillingDbHelper {
     if (_database != null) return _database!;
     final dbPath = await getDatabasesPath();
     final path = join(dbPath, 'otomax_billing_v2.db');
-    _database = await openDatabase(path, version: 1, onCreate: _createDB);
+    _database = await openDatabase(
+      path,
+      version: 2,
+      onCreate: _createDB,
+      onUpgrade: _onUpgradeDB,
+    );
     return _database!;
   }
 
   Future<void> _createDB(Database db, int version) async {
     await db.execute('''
-      CREATE TABLE resellers (
+      CREATE TABLE IF NOT EXISTS resellers (
         kode TEXT PRIMARY KEY,
         status TEXT NOT NULL,
         kode_upline TEXT NOT NULL,
@@ -103,7 +146,7 @@ class BillingDbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE deposit_history (
+      CREATE TABLE IF NOT EXISTS deposit_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kode_rs TEXT NOT NULL,
         tanggal_raw TEXT NOT NULL,
@@ -115,12 +158,33 @@ class BillingDbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE reseller_phones (
+      CREATE TABLE IF NOT EXISTS reseller_phones (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kode_rs TEXT NOT NULL,
         phone_number TEXT NOT NULL,
         label TEXT NOT NULL,
         UNIQUE(kode_rs, phone_number)
+      )
+    ''');
+
+    await _createNotesTable(db);
+  }
+
+  Future<void> _onUpgradeDB(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      await _createNotesTable(db);
+    }
+  }
+
+  Future<void> _createNotesTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS reseller_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kode_rs TEXT NOT NULL,
+        status_followup TEXT NOT NULL,
+        janji_bayar_date TEXT NOT NULL,
+        catatan TEXT NOT NULL,
+        created_at TEXT NOT NULL
       )
     ''');
   }
@@ -136,7 +200,6 @@ class BillingDbHelper {
       throw Exception('File kosong (0 byte).');
     }
 
-    // 1. Signature ZIP (PK\x03\x04) -> File .XLSX
     if (bytes.length >= 4 &&
         bytes[0] == 0x50 &&
         bytes[1] == 0x4B &&
@@ -145,7 +208,6 @@ class BillingDbHelper {
       return _parseXlsxDirectXml(bytes, fileName);
     }
 
-    // 2. Signature OLE2 (D0 CF 11 E0) -> Excel biner lama 97-2003
     if (bytes.length >= 4 &&
         bytes[0] == 0xD0 &&
         bytes[1] == 0xCF &&
@@ -157,7 +219,6 @@ class BillingDbHelper {
       );
     }
 
-    // 3. Dekode sebagai teks (ekspor .xls HTML table OtoMax, .csv, atau .tsv)
     String content = utf8.decode(bytes, allowMalformed: true);
     if (content.startsWith('\uFEFF')) {
       content = content.substring(1);
@@ -203,619 +264,4 @@ class BillingDbHelper {
   }
 
   static int _colRefToIndex(String cellRef) {
-    final letters = cellRef.replaceAll(RegExp(r'[^A-Za-z]'), '').toUpperCase();
-    if (letters.isEmpty) return -1;
-    int col = 0;
-    for (int i = 0; i < letters.length; i++) {
-      col = col * 26 + (letters.codeUnitAt(i) - 64);
-    }
-    return col - 1;
-  }
-
-  static Map<String, List<List<String>>> _parseXlsxDirectXml(
-    Uint8List bytes,
-    String fileName,
-  ) {
-    final archive = ZipDecoder().decodeBytes(bytes);
-    final Map<String, ArchiveFile> fileMap = {};
-    for (final file in archive.files) {
-      if (file.isFile) {
-        final normPath = file.name.replaceAll('\\', '/');
-        fileMap[normPath] = file;
-      }
-    }
-
-    String readEntryText(String path) {
-      final f = fileMap[path];
-      if (f == null) return '';
-      final raw = f.content as List<int>;
-      return utf8.decode(raw, allowMalformed: true);
-    }
-
-    // 1. Baca SharedStrings jika tersedia
-    final List<String> sharedStrings = [];
-    final ssXml = readEntryText('xl/sharedStrings.xml');
-    if (ssXml.isNotEmpty) {
-      final siRegex = RegExp(r'<si\b[^>]*>(.*?)</si>', dotAll: true);
-      final tRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
-      for (final siMatch in siRegex.allMatches(ssXml)) {
-        final siBody = siMatch.group(1) ?? '';
-        final buf = StringBuffer();
-        for (final tMatch in tRegex.allMatches(siBody)) {
-          buf.write(_decodeXmlEntities(tMatch.group(1) ?? ''));
-        }
-        sharedStrings.add(buf.toString().trim());
-      }
-    }
-
-    // 2. Pemetaan rId -> Target worksheet dari xl/_rels/workbook.xml.rels
-    final Map<String, String> relTargets = {};
-    final relsXml = readEntryText('xl/_rels/workbook.xml.rels');
-    if (relsXml.isNotEmpty) {
-      final relRegex = RegExp(r'<Relationship\b([^>]*)/?>', dotAll: true);
-      final idAttr = RegExp(r'\bId="([^"]+)"');
-      final targetAttr = RegExp(r'\bTarget="([^"]+)"');
-      for (final m in relRegex.allMatches(relsXml)) {
-        final attrs = m.group(1) ?? '';
-        final id = idAttr.firstMatch(attrs)?.group(1) ?? '';
-        var target = targetAttr.firstMatch(attrs)?.group(1) ?? '';
-        if (id.isNotEmpty && target.isNotEmpty) {
-          target = target.replaceAll('\\', '/');
-          if (target.startsWith('/')) {
-            target = target.substring(1);
-          } else if (!target.startsWith('xl/')) {
-            target = 'xl/$target';
-          }
-          relTargets[id] = target;
-        }
-      }
-    }
-
-    // 3. Daftar nama sheet dari xl/workbook.xml
-    final List<MapEntry<String, String>> orderedSheets = [];
-    final wbXml = readEntryText('xl/workbook.xml');
-    if (wbXml.isNotEmpty) {
-      final sheetRegex = RegExp(r'<sheet\b([^>]*)/?>', dotAll: true);
-      final nameAttr = RegExp(r'\bname="([^"]+)"');
-      final ridAttr = RegExp(r'\b(?:r:)?id="([^"]+)"');
-      for (final m in sheetRegex.allMatches(wbXml)) {
-        final attrs = m.group(1) ?? '';
-        final name = _decodeXmlEntities(nameAttr.firstMatch(attrs)?.group(1) ?? '');
-        final rid = ridAttr.firstMatch(attrs)?.group(1) ?? '';
-        final target = relTargets[rid] ?? '';
-        if (name.isNotEmpty && target.isNotEmpty && fileMap.containsKey(target)) {
-          orderedSheets.add(MapEntry(name, target));
-        }
-      }
-    }
-
-    // Fallback jika workbook.xml tidak terpetakan
-    if (orderedSheets.isEmpty) {
-      final wsKeys = fileMap.keys
-          .where((k) => k.startsWith('xl/worksheets/sheet') && k.endsWith('.xml'))
-          .toList()
-        ..sort();
-      for (int i = 0; i < wsKeys.length; i++) {
-        orderedSheets.add(MapEntry('Sheet${i + 1}', wsKeys[i]));
-      }
-    }
-
-    if (orderedSheets.isEmpty) {
-      throw Exception('Tidak ditemukan worksheet di dalam file "$fileName".');
-    }
-
-    // 4. Parse baris & sel XML setiap sheet
-    final Map<String, List<List<String>>> result = {};
-    final rowRegex = RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true);
-    final cellRegex = RegExp(r'<c\b([^>]*)>(.*?)</c>', dotAll: true);
-    final rAttrRegex = RegExp(r'\br="([^"]+)"');
-    final tAttrRegex = RegExp(r'\bt="([^"]+)"');
-    final vRegex = RegExp(r'<v\b[^>]*>(.*?)</v>', dotAll: true);
-    final inlineTRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
-
-    for (final entry in orderedSheets) {
-      final sheetXml = readEntryText(entry.value);
-      if (sheetXml.isEmpty) continue;
-
-      final List<List<String>> parsedRows = [];
-      for (final rowMatch in rowRegex.allMatches(sheetXml)) {
-        final rowBody = rowMatch.group(1) ?? '';
-        final Map<int, String> rowCells = {};
-        int fallbackCol = 0;
-
-        for (final cMatch in cellRegex.allMatches(rowBody)) {
-          final attrs = cMatch.group(1) ?? '';
-          final cBody = cMatch.group(2) ?? '';
-          final ref = rAttrRegex.firstMatch(attrs)?.group(1) ?? '';
-          final type = tAttrRegex.firstMatch(attrs)?.group(1) ?? '';
-
-          int colIdx = _colRefToIndex(ref);
-          if (colIdx < 0) colIdx = fallbackCol;
-          fallbackCol = colIdx + 1;
-
-          String val = '';
-          if (type == 's') {
-            final idxStr = vRegex.firstMatch(cBody)?.group(1)?.trim() ?? '';
-            final sIdx = int.tryParse(idxStr);
-            if (sIdx != null && sIdx >= 0 && sIdx < sharedStrings.length) {
-              val = sharedStrings[sIdx];
-            }
-          } else if (type == 'inlineStr') {
-            final buf = StringBuffer();
-            for (final tm in inlineTRegex.allMatches(cBody)) {
-              buf.write(_decodeXmlEntities(tm.group(1) ?? ''));
-            }
-            val = buf.toString().trim();
-          } else {
-            val = _decodeXmlEntities(vRegex.firstMatch(cBody)?.group(1) ?? '').trim();
-          }
-
-          rowCells[colIdx] = val;
-        }
-
-        if (rowCells.isNotEmpty) {
-          final maxCol = rowCells.keys.reduce((a, b) => a > b ? a : b);
-          final List<String> denseRow = List.generate(
-            maxCol + 1,
-            (i) => rowCells[i] ?? '',
-          );
-          if (denseRow.any((c) => c.isNotEmpty)) {
-            parsedRows.add(denseRow);
-          }
-        }
-      }
-
-      if (parsedRows.isNotEmpty) {
-        result[entry.key] = parsedRows;
-      }
-    }
-
-    if (result.isEmpty) {
-      throw Exception('Seluruh sheet di dalam "$fileName" kosong.');
-    }
-
-    return result;
-  }
-
-  static List<List<String>> _parseHtmlTableRows(String html) {
-    final List<List<String>> rows = [];
-    final trRegex = RegExp(r'<tr[^>]*>(.*?)</tr>', caseSensitive: false, dotAll: true);
-    final tdRegex = RegExp(r'<t[dh][^>]*>(.*?)</t[dh]>', caseSensitive: false, dotAll: true);
-    final tagRegex = RegExp(r'<[^>]*>');
-
-    for (final trMatch in trRegex.allMatches(html)) {
-      final trContent = trMatch.group(1) ?? '';
-      final List<String> cells = [];
-      for (final tdMatch in tdRegex.allMatches(trContent)) {
-        String cellText = _decodeXmlEntities(
-          (tdMatch.group(1) ?? '').replaceAll(tagRegex, ' '),
-        ).replaceAll(RegExp(r'\s+'), ' ').trim();
-        cells.add(cellText);
-      }
-      if (cells.isNotEmpty && cells.any((c) => c.isNotEmpty)) {
-        rows.add(cells);
-      }
-    }
-    return rows;
-  }
-
-  static List<List<String>> _parseDelimitedTextRows(String text) {
-    final lines = text.split(RegExp(r'\r?\n')).where((l) => l.trim().isNotEmpty).toList();
-    if (lines.isEmpty) return [];
-
-    final headerLine = lines.first;
-    int tabCount = '\t'.allMatches(headerLine).length;
-    int semiCount = ';'.allMatches(headerLine).length;
-    int commaCount = ','.allMatches(headerLine).length;
-
-    String delimiter = ',';
-    if (tabCount >= semiCount && tabCount >= commaCount && tabCount > 0) {
-      delimiter = '\t';
-    } else if (semiCount >= commaCount && semiCount > 0) {
-      delimiter = ';';
-    }
-
-    final List<List<String>> rows = [];
-    for (final line in lines) {
-      final List<String> cells = [];
-      final StringBuffer current = StringBuffer();
-      bool inQuotes = false;
-
-      for (int i = 0; i < line.length; i++) {
-        final ch = line[i];
-        if (ch == '"') {
-          if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
-            current.write('"');
-            i++;
-          } else {
-            inQuotes = !inQuotes;
-          }
-        } else if (ch == delimiter && !inQuotes) {
-          cells.add(current.toString().trim());
-          current.clear();
-        } else {
-          current.write(ch);
-        }
-      }
-      cells.add(current.toString().trim());
-      if (cells.any((c) => c.isNotEmpty)) {
-        rows.add(cells);
-      }
-    }
-    return rows;
-  }
-
-  static int parseOtomaxNumber(String raw) {
-    String str = raw.trim();
-    if (str.isEmpty) return 0;
-    str = str.replaceAll(RegExp(r'[Rr][Pp]'), '').replaceAll(' ', '');
-
-    if (RegExp(r'^-?\d+\.\d{1,2}$').hasMatch(str)) {
-      return double.tryParse(str)?.round() ?? 0;
-    }
-    if (RegExp(r'^-?\d+,\d{1,2}$').hasMatch(str)) {
-      return double.tryParse(str.replaceAll(',', '.'))?.round() ?? 0;
-    }
-
-    str = str.replaceAll('.', '').replaceAll(',', '');
-    return int.tryParse(str) ?? 0;
-  }
-
-  static DateTime? parseOtomaxDate(String raw) {
-    final s = raw.trim();
-    if (s.isEmpty) return null;
-
-    final serialNum = double.tryParse(s);
-    if (serialNum != null && serialNum > 30000 && serialNum < 80000) {
-      return DateTime(1899, 12, 30).add(Duration(days: serialNum.floor()));
-    }
-
-    final isoTry = DateTime.tryParse(s);
-    if (isoTry != null) return isoTry;
-
-    final datePart = s.split(' ').first;
-    final sep = datePart.contains('/') ? '/' : (datePart.contains('-') ? '-' : '');
-    if (sep.isNotEmpty) {
-      final parts = datePart.split(sep);
-      if (parts.length == 3) {
-        final p0 = int.tryParse(parts[0]);
-        final p1 = int.tryParse(parts[1]);
-        final p2 = int.tryParse(parts[2]);
-        if (p0 != null && p1 != null && p2 != null) {
-          if (parts[0].length == 4) {
-            return DateTime(p0, p1, p2);
-          }
-          final fullYear = p2 < 100 ? 2000 + p2 : p2;
-          return DateTime(fullYear, p1, p0);
-        }
-      }
-    }
-    return null;
-  }
-
-  static String normalizePhone(String raw) {
-    String clean = raw.replaceAll(RegExp(r'[^0-9+]'), '');
-    if (clean.startsWith('62')) {
-      clean = '0${clean.substring(2)}';
-    } else if (clean.startsWith('+62')) {
-      clean = '0${clean.substring(3)}';
-    }
-    return clean;
-  }
-
-  static bool isDepositValid(int nominal, String keterangan) {
-    if (nominal <= 0) return false;
-    final ket = keterangan.toLowerCase();
-    const invalidKeywords = [
-      'tarik',
-      'ditarik',
-      'batal',
-      'cancel',
-      'koreksi',
-      'refund',
-      'reversal',
-    ];
-    for (final kw in invalidKeywords) {
-      if (ket.contains(kw)) return false;
-    }
-    return true;
-  }
-
-  String _cell(List<String> row, int idx) {
-    if (idx < 0 || idx >= row.length) return '';
-    return row[idx].trim();
-  }
-
-  // ==========================================================================
-  // 1. IMPOR MASTER RS
-  // ==========================================================================
-  Future<String> importMasterRsRows(List<List<String>> rows, String sheetName) async {
-    if (rows.length < 2) {
-      throw Exception('Sheet "$sheetName" kosong atau hanya berisi judul kolom.');
-    }
-
-    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
-
-    int idxStatus = headers.indexWhere((h) => h.contains('status'));
-    int idxUpline = headers.indexWhere((h) => h.contains('upline'));
-    int idxKode = headers.indexWhere((h) => h == 'kode' || h == 'kode rs' || h == 'id');
-    int idxNama = headers.indexWhere((h) => h == 'nama' || h == 'nama rs');
-    int idxLimit = headers.indexWhere((h) => h.contains('limit'));
-    int idxSaldo = headers.indexWhere((h) => h == 'saldo');
-    int idxPemilik = headers.indexWhere((h) => h.contains('pemilik'));
-    int idxKet = headers.indexWhere((h) => h.contains('keterangan'));
-    int idxAktivitas = headers.indexWhere((h) => h.contains('aktivitas') || h.contains('tgl'));
-
-    if (idxKode == -1) {
-      if (idxStatus == 0) {
-        idxUpline = 1;
-        idxKode = 2;
-        idxNama = 3;
-        idxLimit = 4;
-        idxSaldo = 5;
-        idxPemilik = 6;
-        idxKet = 7;
-        idxAktivitas = 8;
-      } else {
-        idxUpline = 0;
-        idxKode = 1;
-        idxNama = 2;
-        idxLimit = 3;
-        idxSaldo = 4;
-        idxPemilik = 5;
-        idxKet = 6;
-        idxAktivitas = 7;
-      }
-    }
-
-    final db = await instance.database;
-    int importedCount = 0;
-
-    await db.transaction((txn) async {
-      await txn.delete('resellers');
-      for (int i = 1; i < rows.length; i++) {
-        final row = rows[i];
-        final kode = _cell(row, idxKode).toUpperCase();
-        if (kode.isEmpty) continue;
-
-        final rawStatus = idxStatus >= 0 ? _cell(row, idxStatus).toUpperCase() : 'AKTIF';
-        final statusClean = rawStatus.isEmpty ? 'AKTIF' : rawStatus;
-
-        await txn.insert(
-          'resellers',
-          {
-            'kode': kode,
-            'status': statusClean,
-            'kode_upline': _cell(row, idxUpline).toUpperCase(),
-            'nama': _cell(row, idxNama),
-            'limit_saldo': parseOtomaxNumber(_cell(row, idxLimit)),
-            'saldo': parseOtomaxNumber(_cell(row, idxSaldo)),
-            'nama_pemilik': _cell(row, idxPemilik),
-            'keterangan': _cell(row, idxKet),
-            'tgl_aktivitas': _cell(row, idxAktivitas),
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-        importedCount++;
-      }
-    });
-
-    if (importedCount == 0) {
-      throw Exception('0 baris terbaca dari "$sheetName". Pastikan kolom "Kode" tersedia.');
-    }
-
-    return 'Berhasil mengimpor $importedCount akun Master RS ($sheetName).';
-  }
-
-  // ==========================================================================
-  // 2. IMPOR HISTORI DEPOSIT
-  // ==========================================================================
-  Future<String> importDepositRows(List<List<String>> rows, String sheetName) async {
-    if (rows.length < 2) {
-      throw Exception('Sheet "$sheetName" kosong.');
-    }
-
-    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
-
-    int idxKode = headers.indexWhere((h) => h.contains('kode') || h.contains('reseller') || h == 'id');
-    int idxTgl = headers.indexWhere((h) => h.contains('tgl') || h.contains('tanggal') || h.contains('waktu'));
-    int idxNominal = headers.indexWhere((h) => h.contains('jumlah') || h.contains('nominal') || h.contains('kredit') || h.contains('deposit'));
-    int idxKet = headers.indexWhere((h) => h.contains('ket') || h.contains('catatan') || h.contains('berita'));
-
-    if (idxKode == -1) idxKode = 1;
-    if (idxTgl == -1) idxTgl = 0;
-    if (idxNominal == -1) idxNominal = 2;
-    if (idxKet == -1) idxKet = 3;
-
-    final db = await instance.database;
-    int totalRows = 0;
-    int validRows = 0;
-
-    await db.transaction((txn) async {
-      await txn.delete('deposit_history');
-      for (int i = 1; i < rows.length; i++) {
-        final row = rows[i];
-        final kode = _cell(row, idxKode).toUpperCase();
-        if (kode.isEmpty) continue;
-
-        final rawDateStr = _cell(row, idxTgl);
-        final parsedDt = parseOtomaxDate(rawDateStr);
-        final isoStr = parsedDt != null ? parsedDt.toIso8601String() : '';
-
-        final nominal = parseOtomaxNumber(_cell(row, idxNominal));
-        final ket = _cell(row, idxKet);
-        final valid = isDepositValid(nominal, ket);
-
-        await txn.insert('deposit_history', {
-          'kode_rs': kode,
-          'tanggal_raw': rawDateStr,
-          'tanggal_iso': isoStr,
-          'nominal': nominal,
-          'keterangan': ket,
-          'is_valid': valid ? 1 : 0,
-        });
-
-        totalRows++;
-        if (valid) validRows++;
-      }
-    });
-
-    if (totalRows == 0) {
-      throw Exception('0 mutasi deposit terbaca dari "$sheetName".');
-    }
-
-    return 'Berhasil mengimpor $totalRows mutasi deposit ($validRows deposit valid, ${totalRows - validRows} ditarik/batal).';
-  }
-
-  // ==========================================================================
-  // 3. IMPOR DATA PENGIRIM / NO. TELP RS
-  // ==========================================================================
-  Future<String> importPhoneRows(List<List<String>> rows, String sheetName) async {
-    if (rows.length < 2) {
-      throw Exception('Sheet "$sheetName" kosong.');
-    }
-
-    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
-
-    int idxKode = headers.indexWhere((h) => h.contains('kode') || h.contains('reseller') || h == 'id');
-    int idxPhone = headers.indexWhere((h) => h.contains('pengirim') || h.contains('telp') || h.contains('hp') || h.contains('nomor') || h.contains('tujuan'));
-    int idxLabel = headers.indexWhere((h) => h.contains('tipe') || h.contains('jenis') || h.contains('keterangan') || h.contains('nama'));
-
-    if (idxKode == -1) idxKode = 0;
-    if (idxPhone == -1) idxPhone = 1;
-
-    final db = await instance.database;
-    int count = 0;
-
-    await db.transaction((txn) async {
-      await txn.delete('reseller_phones');
-      for (int i = 1; i < rows.length; i++) {
-        final row = rows[i];
-        final kode = _cell(row, idxKode).toUpperCase();
-        final rawPhone = _cell(row, idxPhone);
-        final phone = normalizePhone(rawPhone);
-        if (kode.isEmpty || phone.length < 8) continue;
-
-        final label = idxLabel >= 0 ? _cell(row, idxLabel) : 'Pengirim';
-        await txn.insert(
-          'reseller_phones',
-          {
-            'kode_rs': kode,
-            'phone_number': phone,
-            'label': label.isEmpty ? 'Pengirim' : label,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-        count++;
-      }
-    });
-
-    if (count == 0) {
-      throw Exception('0 nomor telepon terbaca dari "$sheetName".');
-    }
-
-    return 'Berhasil mengimpor $count nomor pengirim/telepon RS.';
-  }
-
-  // ==========================================================================
-  // STATISTIK & QUERY DATA GABUNGAN
-  // ==========================================================================
-  Future<DatabaseStats> getStats() async {
-    final db = await instance.database;
-    final mCount = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM resellers')) ??
-        0;
-    final dCount = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM deposit_history')) ??
-        0;
-    final pCount = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM reseller_phones')) ??
-        0;
-    return DatabaseStats(
-      masterCount: mCount,
-      depositCount: dCount,
-      phoneCount: pCount,
-    );
-  }
-
-  Future<List<ResellerSummary>> getAllResellerSummaries() async {
-    final db = await instance.database;
-    final rsRows = await db.query('resellers', orderBy: 'saldo ASC, nama ASC');
-    final depRows = await db.query(
-      'deposit_history',
-      where: 'is_valid = 1',
-      orderBy: 'tanggal_iso DESC',
-    );
-    final phoneRows = await db.query('reseller_phones');
-
-    final Map<String, Map<String, dynamic>> latestValidDeposit = {};
-    for (final d in depRows) {
-      final k = d['kode_rs'].toString();
-      if (!latestValidDeposit.containsKey(k)) {
-        latestValidDeposit[k] = d;
-      }
-    }
-
-    final Map<String, List<String>> phoneMap = {};
-    for (final p in phoneRows) {
-      final k = p['kode_rs'].toString();
-      phoneMap.putIfAbsent(k, () => []).add(p['phone_number'].toString());
-    }
-
-    final now = DateTime.now();
-    final todayOnly = DateTime(now.year, now.month, now.day);
-
-    return rsRows.map((r) {
-      final kode = r['kode'].toString();
-      final dep = latestValidDeposit[kode];
-      String? lastDepRaw;
-      int? diffDays;
-
-      if (dep != null) {
-        lastDepRaw = dep['tanggal_raw'].toString();
-        final iso = dep['tanggal_iso'].toString();
-        final dt = DateTime.tryParse(iso);
-        if (dt != null) {
-          final depDayOnly = DateTime(dt.year, dt.month, dt.day);
-          diffDays = todayOnly.difference(depDayOnly).inDays;
-        }
-      }
-
-      return ResellerSummary(
-        kode: kode,
-        status: r['status'].toString(),
-        kodeUpline: r['kode_upline'].toString(),
-        nama: r['nama'].toString(),
-        limitSaldo: (r['limit_saldo'] as int?) ?? 0,
-        saldo: (r['saldo'] as int?) ?? 0,
-        namaPemilik: r['nama_pemilik'].toString(),
-        keterangan: r['keterangan'].toString(),
-        tglAktivitas: r['tgl_aktivitas'].toString(),
-        lastValidDepositDate: lastDepRaw,
-        daysSinceLastDeposit: diffDays,
-        phones: phoneMap[kode] ?? [],
-      );
-    }).toList();
-  }
-
-  Future<List<DepositRecord>> getDepositHistoryForRs(String kodeRs) async {
-    final db = await instance.database;
-    final maps = await db.query(
-      'deposit_history',
-      where: 'kode_rs = ?',
-      whereArgs: [kodeRs.toUpperCase()],
-      orderBy: 'tanggal_iso DESC, id DESC',
-    );
-    return maps
-        .map((m) => DepositRecord(
-              id: m['id'] as int?,
-              kodeRs: m['kode_rs'].toString(),
-              tanggalRaw: m['tanggal_raw'].toString(),
-              tanggalIso: m['tanggal_iso'].toString(),
-              nominal: (m['nominal'] as int?) ?? 0,
-              keterangan: m['keterangan'].toString(),
-              isValid: (m['is_valid'] as int?) == 1,
-            ))
-        .toList();
-  }
-}
+    final letters = cellRef.replaceAll(RegExp(r'[^
