@@ -1,5 +1,6 @@
-import 'package:excel/excel.dart' as xls;
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:excel/excel.dart' as xls;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -50,6 +51,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   List<ResellerSummary> _allData = [];
   List<ResellerSummary> _filteredData = [];
+  DatabaseStats _stats = DatabaseStats(masterCount: 0, depositCount: 0, phoneCount: 0);
   bool _onlyOverdue7Days = false;
   bool _onlyHasDebt = false;
   bool _isLoading = true;
@@ -63,9 +65,11 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   Future<void> _loadData() async {
     setState(() => _isLoading = true);
     final list = await BillingDbHelper.instance.getAllResellerSummaries();
+    final stats = await BillingDbHelper.instance.getStats();
     if (!mounted) return;
     setState(() {
       _allData = list;
+      _stats = stats;
       _isLoading = false;
     });
     _applyFilter();
@@ -86,62 +90,164 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     });
   }
 
+  void _showResultDialog(String title, String message, bool isSuccess) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: Icon(
+          isSuccess ? Icons.check_circle : Icons.error,
+          color: isSuccess ? Colors.green : Colors.red,
+          size: 44,
+        ),
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _pickAndImportExcel(int importType) async {
     // importType: 1 = Master RS, 2 = Histori Deposit, 3 = Data Pengirim/Telp
     Navigator.pop(context); // tutup drawer
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['xlsx'],
-    );
-    if (result == null || result.files.single.path == null) return;
 
-    final filePath = result.files.single.path!;
-    final bytes = File(filePath).readAsBytesSync();
-    final workbook = xls.Excel.decodeBytes(bytes);
-    final sheets = workbook.tables.keys.toList();
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.any,
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
 
-    String? chosenSheet = sheets.first;
-    if (sheets.length > 1 && mounted) {
-      chosenSheet = await showDialog<String>(
+      final picked = result.files.single;
+      final fileName = picked.name;
+      if (!fileName.toLowerCase().endsWith('.xlsx')) {
+        _showResultDialog(
+          'Format File Tidak Sesuai',
+          'File yang dipilih adalah "$fileName". Harap pilih file Excel berakhiran .xlsx.',
+          false,
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      // Tampilkan popup loading agar progres terlihat jelas
+      showDialog(
         context: context,
-        builder: (ctx) => SimpleDialog(
-          title: const Text('Pilih Tab / Sheet Excel'),
-          children: sheets
-              .map((s) => SimpleDialogOption(
-                    onPressed: () => Navigator.pop(ctx, s),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Text(s, style: const TextStyle(fontSize: 16)),
-                    ),
-                  ))
-              .toList(),
+        barrierDismissible: false,
+        builder: (_) => const AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Expanded(child: Text('Membaca & memproses file Excel...')),
+            ],
+          ),
         ),
       );
-      if (chosenSheet == null) return;
-    }
 
-    setState(() => _isLoading = true);
-    String msg = '';
-    try {
+      Uint8List? bytes = picked.bytes;
+      if (bytes == null && picked.path != null) {
+        bytes = await File(picked.path!).readAsBytes();
+      }
+      if (bytes == null || bytes.isEmpty) {
+        if (mounted) Navigator.pop(context);
+        _showResultDialog(
+          'Gagal Membaca File',
+          'Isi file Excel kosong atau tidak dapat diakses dari penyimpanan HP.',
+          false,
+        );
+        return;
+      }
+
+      final workbook = xls.Excel.decodeBytes(bytes);
+      final sheets = workbook.tables.keys.toList();
+
+      // Tutup popup loading sebelum memilih sheet (jika sheet > 1)
+      if (mounted) Navigator.pop(context);
+
+      if (sheets.isEmpty) {
+        _showResultDialog(
+          'Sheet Tidak Ditemukan',
+          'File "$fileName" tidak memiliki sheet data yang valid.',
+          false,
+        );
+        return;
+      }
+
+      String? chosenSheet = sheets.first;
+      if (sheets.length > 1 && mounted) {
+        chosenSheet = await showDialog<String>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => SimpleDialog(
+            title: const Text('Pilih Tab / Sheet Excel'),
+            children: sheets
+                .map((s) => SimpleDialogOption(
+                      onPressed: () => Navigator.pop(ctx, s),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.table_chart, color: Colors.indigo),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(s, style: const TextStyle(fontSize: 16)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ))
+                .toList(),
+          ),
+        );
+        if (chosenSheet == null) return;
+      }
+
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => AlertDialog(
+          content: Row(
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(width: 16),
+              Expanded(child: Text('Menyimpan data dari "$chosenSheet"...')),
+            ],
+          ),
+        ),
+      );
+
+      String msg = '';
       if (importType == 1) {
         msg = await BillingDbHelper.instance
-            .importMasterRsExcel(filePath, sheetName: chosenSheet);
+            .importMasterRsBytes(bytes, sheetName: chosenSheet);
       } else if (importType == 2) {
         msg = await BillingDbHelper.instance
-            .importDepositExcel(filePath, sheetName: chosenSheet);
+            .importDepositBytes(bytes, sheetName: chosenSheet);
       } else {
         msg = await BillingDbHelper.instance
-            .importPhonesExcel(filePath, sheetName: chosenSheet);
+            .importPhonesBytes(bytes, sheetName: chosenSheet);
       }
-    } catch (e) {
-      msg = 'Gagal membaca Excel: $e';
-    }
 
-    await _loadData();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 4)),
-    );
+      if (mounted) Navigator.pop(context); // tutup loading simpan
+      await _loadData();
+      _showResultDialog('Impor Berhasil', msg, true);
+    } catch (e) {
+      if (mounted && Navigator.canPop(context)) {
+        Navigator.pop(context);
+      }
+      _showResultDialog(
+        'Impor Gagal',
+        'Terjadi kesalahan saat memproses file Excel:\n$e',
+        false,
+      );
+    }
   }
 
   Color _statusColor(String status) {
@@ -416,19 +522,19 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             ListTile(
               leading: const Icon(Icons.people_alt, color: Colors.indigo),
               title: const Text('1. Impor Data Master RS'),
-              subtitle: const Text('Kode, Upline, Saldo, Limit, Status'),
+              subtitle: Text('Tersimpan: ${_stats.masterCount} akun'),
               onTap: () => _pickAndImportExcel(1),
             ),
             ListTile(
               leading: const Icon(Icons.history_edu, color: Colors.teal),
               title: const Text('2. Impor Histori Deposit'),
-              subtitle: const Text('Patokan tanggal deposit valid'),
+              subtitle: Text('Tersimpan: ${_stats.depositCount} mutasi'),
               onTap: () => _pickAndImportExcel(2),
             ),
             ListTile(
               leading: const Icon(Icons.contact_phone, color: Colors.deepOrange),
               title: const Text('3. Impor Pengirim / No. Telp'),
-              subtitle: const Text('Multi-nomor HP & WA per Kode RS'),
+              subtitle: Text('Tersimpan: ${_stats.phoneCount} nomor'),
               onTap: () => _pickAndImportExcel(3),
             ),
           ],
@@ -436,8 +542,21 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       ),
       body: Column(
         children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            color: Colors.indigo.shade50,
+            child: Text(
+              'Data Tersimpan → Master RS: ${_stats.masterCount} | Depo: ${_stats.depositCount} | No. HP: ${_stats.phoneCount}',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Colors.indigo.shade900,
+              ),
+            ),
+          ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
             child: TextField(
               controller: _searchCtrl,
               onChanged: (_) => _applyFilter(),
@@ -462,6 +581,16 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(
               children: [
+                FilterChip(
+                  label: Text('Semua RS (${_allData.length})'),
+                  selected: !_onlyOverdue7Days && !_onlyHasDebt,
+                  onSelected: (_) {
+                    _onlyOverdue7Days = false;
+                    _onlyHasDebt = false;
+                    _applyFilter();
+                  },
+                ),
+                const SizedBox(width: 8),
                 FilterChip(
                   label: Text('Jatuh Tempo ≥ 7 Hari ($overdueCount)'),
                   selected: _onlyOverdue7Days,
@@ -492,7 +621,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                         child: Padding(
                           padding: EdgeInsets.all(24),
                           child: Text(
-                            'Belum ada data RS yang cocok.\nBuka menu garis tiga (☰) di kiri atas untuk mengimpor file Excel OtoMax.',
+                            'Belum ada data RS yang tampil.\nBuka menu garis tiga (☰) di kiri atas untuk mengimpor file Excel (.xlsx).',
                             textAlign: TextAlign.center,
                           ),
                         ),
