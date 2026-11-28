@@ -96,6 +96,100 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     });
   }
 
+  void _showAboutAppDialog({bool fromDrawer = false}) {
+    if (fromDrawer && Navigator.canPop(context)) {
+      Navigator.pop(context);
+    }
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: CircleAvatar(
+          radius: 28,
+          backgroundColor: Colors.indigo.shade100,
+          child: const Icon(Icons.fact_check, size: 32, color: Colors.indigo),
+        ),
+        title: const Text(
+          'Cek Data & Tagihan RS',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: Colors.indigo.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Text(
+                    'Versi 1.0.0 • OtoMax Collection Tool',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.indigo,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Tentang Pembuat:',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 4),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade100,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Tuwuh Widadi',
+                      style:
+                          TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                    ),
+                    Text(
+                      'New Label Store Dev',
+                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Fungsi Utama Aplikasi:',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '• Membaca file ekspor OtoMax (.xlsx, .xls, .csv) secara offline.\n'
+                '• Menghitung tagihan otomatis dari saldo minus yang terpakai.\n'
+                '• Menyaring mutasi penarikan (tarik/ditarik/batal) untuk mendeteksi jatuh tempo penagihan ≥ 7 hari.\n'
+                '• Akses cepat Telepon & WhatsApp multi-nomor per akun RS.',
+                style: TextStyle(fontSize: 12.5, height: 1.4),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Tutup'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _showResultDialog(String title, String message, bool isSuccess) {
     if (!mounted) return;
     showDialog(
@@ -496,6 +590,13 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       appBar: AppBar(
         title: const Text('Cek Data & Tagihan RS'),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.info_outline),
+            tooltip: 'Tentang Aplikasi & Pembuat',
+            onPressed: () => _showAboutAppDialog(),
+          ),
+        ],
       ),
       drawer: Drawer(
         child: ListView(
@@ -559,6 +660,13 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
               title: const Text('3. Impor Pengirim / No. Telp'),
               subtitle: Text('Tersimpan: ${_stats.phoneCount} nomor'),
               onTap: () => _pickAndImportSpreadsheet(3),
+            ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.info_outline, color: Colors.blueGrey),
+              title: const Text('Tentang Aplikasi & Pembuat'),
+              subtitle: const Text('v1.0.0 • Tuwuh Widadi'),
+              onTap: () => _showAboutAppDialog(fromDrawer: true),
             ),
           ],
         ),
