@@ -37,6 +37,7 @@ class ResellerSummary {
   final int? daysSinceLastDeposit;
   final List<String> phones;
   final FollowUpNote? latestNote;
+  final bool isInRekap;
 
   ResellerSummary({
     required this.kode,
@@ -53,6 +54,7 @@ class ResellerSummary {
     this.daysSinceLastDeposit,
     this.phones = const [],
     this.latestNote,
+    this.isInRekap = false,
   });
 
   String get statusAkunLabel => isAktif ? 'AKTIF' : 'NONAKTIF';
@@ -129,7 +131,7 @@ class BillingDbHelper {
     final path = join(dbPath, 'otomax_billing_v3.db');
     _database = await openDatabase(
       path,
-      version: 4,
+      version: 5,
       onCreate: _createDB,
       onUpgrade: _onUpgradeDB,
     );
@@ -179,6 +181,7 @@ class BillingDbHelper {
     ''');
 
     await _createNotesTable(db);
+    await _createRekapTable(db);
   }
 
   Future<void> _onUpgradeDB(Database db, int oldVersion, int newVersion) async {
@@ -209,6 +212,9 @@ class BillingDbHelper {
             "ALTER TABLE resellers ADD COLUMN is_suspend INTEGER NOT NULL DEFAULT 0");
       } catch (_) {}
     }
+    if (oldVersion < 5) {
+      await _createRekapTable(db);
+    }
   }
 
   Future<void> _createNotesTable(Database db) async {
@@ -220,6 +226,15 @@ class BillingDbHelper {
         janji_bayar_date TEXT NOT NULL,
         catatan TEXT NOT NULL,
         created_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  Future<void> _createRekapTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS rekap_items (
+        kode_rs TEXT PRIMARY KEY,
+        added_at TEXT NOT NULL
       )
     ''');
   }
@@ -347,8 +362,8 @@ class BillingDbHelper {
     final relsXml = readEntryText('xl/_rels/workbook.xml.rels');
     if (relsXml.isNotEmpty) {
       final relRegex = RegExp(r'<Relationship\b([^>]*)/?>', dotAll: true);
-      final idAttr = RegExp(r'\bId="([^"]+)"');
-      final targetAttr = RegExp(r'\bTarget="([^"]+)"');
+      final idAttr = RegExp(r'''\bId\s*=\s*["']([^"']+)["']''');
+      final targetAttr = RegExp(r'''\bTarget\s*=\s*["']([^"']+)["']''');
       for (final m in relRegex.allMatches(relsXml)) {
         final attrs = m.group(1) ?? '';
         final id = idAttr.firstMatch(attrs)?.group(1) ?? '';
@@ -369,8 +384,8 @@ class BillingDbHelper {
     final wbXml = readEntryText('xl/workbook.xml');
     if (wbXml.isNotEmpty) {
       final sheetRegex = RegExp(r'<sheet\b([^>]*)/?>', dotAll: true);
-      final nameAttr = RegExp(r'\bname="([^"]+)"');
-      final ridAttr = RegExp(r'\b(?:r:)?id="([^"]+)"');
+      final nameAttr = RegExp(r'''\bname\s*=\s*["']([^"']+)["']''');
+      final ridAttr = RegExp(r'''\b(?:r:)?id\s*=\s*["']([^"']+)["']''');
       for (final m in sheetRegex.allMatches(wbXml)) {
         final attrs = m.group(1) ?? '';
         final name =
@@ -401,9 +416,9 @@ class BillingDbHelper {
 
     final Map<String, List<List<String>>> result = {};
     final rowRegex = RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true);
-    final cellRegex = RegExp(r'<c\b([^>]*)>(.*?)</c>', dotAll: true);
-    final rAttrRegex = RegExp(r'\br="([^"]+)"');
-    final tAttrRegex = RegExp(r'\bt="([^"]+)"');
+    final cellRegex = RegExp(r'<c\b([^>/]*)(?:>(.*?)</c>|/>)', dotAll: true);
+    final rAttrRegex = RegExp(r'''\br\s*=\s*["']([^"']+)["']''');
+    final tAttrRegex = RegExp(r'''\bt\s*=\s*["']([^"']+)["']''');
     final vRegex = RegExp(r'<v\b[^>]*>(.*?)</v>', dotAll: true);
     final inlineTRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
 
@@ -426,6 +441,11 @@ class BillingDbHelper {
           int colIdx = _colRefToIndex(ref);
           if (colIdx < 0) colIdx = fallbackCol;
           fallbackCol = colIdx + 1;
+
+          if (cBody.isEmpty) {
+            rowCells[colIdx] = '';
+            continue;
+          }
 
           String val = '';
           if (type == 's') {
@@ -657,10 +677,28 @@ class BillingDbHelper {
     return row[idx].trim();
   }
 
+  int _findHeaderRowIndex(List<List<String>> rows, List<String> keywords) {
+    final limit = rows.length < 10 ? rows.length : 10;
+    for (int r = 0; r < limit; r++) {
+      final joined = rows[r].map((c) => c.toLowerCase().trim()).join(' | ');
+      for (final kw in keywords) {
+        if (joined.contains(kw)) return r;
+      }
+    }
+    return 0;
+  }
+
+  String _nowTimestamp() {
+    final now = DateTime.now();
+    final d = now.day.toString().padLeft(2, '0');
+    final m = now.month.toString().padLeft(2, '0');
+    final h = now.hour.toString().padLeft(2, '0');
+    final min = now.minute.toString().padLeft(2, '0');
+    return '$d/$m/${now.year} $h.$min';
+  }
+
   // ==========================================================================
   // 1. IMPOR MASTER RS
-  // Urutan Excel: AKTIF | SUSPEND | UPLINE | KODE RESELLER | NNAMA RESELLER |
-  //               LIMIT SALDO | SALDO | PEMILIK | KETERANGAN / JADWAL | AKTIF TERAKHIR
   // ==========================================================================
   Future<String> importMasterRsRows(
       List<List<String>> rows, String sheetName) async {
@@ -668,19 +706,32 @@ class BillingDbHelper {
       throw Exception('Sheet "$sheetName" kosong atau hanya berisi judul kolom.');
     }
 
-    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
+    final headerRowIdx = _findHeaderRowIndex(
+      rows,
+      ['kode reseller', 'limit saldo', 'nnama reseller', 'nama reseller'],
+    );
+    if (headerRowIdx + 1 >= rows.length) {
+      throw Exception('Sheet "$sheetName" tidak memiliki baris data RS.');
+    }
+
+    final headers =
+        rows[headerRowIdx].map((c) => c.toLowerCase().trim()).toList();
 
     int idxAktif = headers.indexWhere((h) => h == 'aktif');
     int idxSuspend = headers.indexWhere((h) => h == 'suspend');
     int idxStatus = headers.indexWhere((h) => h.contains('status'));
     int idxUpline = headers.indexWhere((h) => h.contains('upline'));
     int idxKode = headers.indexWhere((h) =>
-        h == 'kode reseller' || h == 'kode' || h == 'kode rs' || h == 'id');
+        h == 'kode reseller' ||
+        h == 'kode rs' ||
+        h == 'kode' ||
+        h == 'id reseller' ||
+        h == 'id');
     int idxNama = headers.indexWhere((h) =>
         h == 'nnama reseller' ||
         h == 'nama reseller' ||
-        h == 'nama' ||
         h == 'nama rs' ||
+        h == 'nama' ||
         (h.contains('nama') && !h.contains('pemilik')));
     int idxLimit = headers.indexWhere((h) => h.contains('limit'));
     int idxSaldo = headers.indexWhere((h) => h == 'saldo');
@@ -692,7 +743,6 @@ class BillingDbHelper {
         h.contains('aktivitas') ||
         h.contains('tgl'));
 
-    // Fallback urutan baku sheet MASTER RS
     if (idxKode == -1) {
       idxAktif = 0;
       idxSuspend = 1;
@@ -713,7 +763,7 @@ class BillingDbHelper {
       await txn.delete('resellers');
       final batch = txn.batch();
 
-      for (int i = 1; i < rows.length; i++) {
+      for (int i = headerRowIdx + 1; i < rows.length; i++) {
         final row = rows[i];
         final kode = _cell(row, idxKode).toUpperCase();
         if (kode.isEmpty) continue;
@@ -772,7 +822,6 @@ class BillingDbHelper {
 
   // ==========================================================================
   // 2. IMPOR HISTORI DEPOSIT
-  // Urutan Excel: TANGGAL | KODE RESELLER | NAMA RESELLER | JUMLAH | SALDO AKHIR | KETERANGAN
   // ==========================================================================
   Future<String> importDepositRows(
       List<List<String>> rows, String sheetName) async {
@@ -780,7 +829,16 @@ class BillingDbHelper {
       throw Exception('Sheet "$sheetName" kosong.');
     }
 
-    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
+    final headerRowIdx = _findHeaderRowIndex(
+      rows,
+      ['jumlah', 'saldo akhir', 'tanggal'],
+    );
+    if (headerRowIdx + 1 >= rows.length) {
+      throw Exception('Sheet "$sheetName" tidak memiliki baris data deposit.');
+    }
+
+    final headers =
+        rows[headerRowIdx].map((c) => c.toLowerCase().trim()).toList();
 
     int idxTgl = headers.indexWhere((h) =>
         h == 'tanggal' ||
@@ -811,7 +869,6 @@ class BillingDbHelper {
         h.contains('catatan') ||
         h.contains('berita'));
 
-    // Fallback urutan baku sheet MUTASI DEPOSIT MANUAL,TF,TIKET
     if (idxTgl == -1) idxTgl = 0;
     if (idxKode == -1) idxKode = 1;
     if (idxNama == -1) idxNama = 2;
@@ -827,7 +884,7 @@ class BillingDbHelper {
       await txn.delete('deposit_history');
       final batch = txn.batch();
 
-      for (int i = 1; i < rows.length; i++) {
+      for (int i = headerRowIdx + 1; i < rows.length; i++) {
         final row = rows[i];
         final kode = _cell(row, idxKode).toUpperCase();
         if (kode.isEmpty) continue;
@@ -870,7 +927,6 @@ class BillingDbHelper {
 
   // ==========================================================================
   // 3. IMPOR DATA PENGIRIM / NO. TELP RS
-  // Urutan Excel: TIPE | PENGIRIM | KODE RESELLER | NAMA RESELLER | ... | UPLINE
   // ==========================================================================
   Future<String> importPhoneRows(
       List<List<String>> rows, String sheetName) async {
@@ -878,7 +934,16 @@ class BillingDbHelper {
       throw Exception('Sheet "$sheetName" kosong.');
     }
 
-    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
+    final headerRowIdx = _findHeaderRowIndex(
+      rows,
+      ['pengirim', 'tipe'],
+    );
+    if (headerRowIdx + 1 >= rows.length) {
+      throw Exception('Sheet "$sheetName" tidak memiliki baris data pengirim.');
+    }
+
+    final headers =
+        rows[headerRowIdx].map((c) => c.toLowerCase().trim()).toList();
 
     int idxTipe = headers.indexWhere((h) => h == 'tipe' || h.contains('jenis'));
     int idxPhone = headers.indexWhere((h) =>
@@ -896,7 +961,6 @@ class BillingDbHelper {
     int idxNama = headers.indexWhere((h) =>
         h == 'nama reseller' || h == 'nama' || h.contains('nama'));
 
-    // Fallback urutan baku sheet PENGIRIM
     if (idxTipe == -1) idxTipe = 0;
     if (idxPhone == -1) idxPhone = 1;
     if (idxKode == -1) idxKode = 2;
@@ -909,10 +973,9 @@ class BillingDbHelper {
       await txn.delete('reseller_phones');
       final batch = txn.batch();
 
-      for (int i = 1; i < rows.length; i++) {
+      for (int i = headerRowIdx + 1; i < rows.length; i++) {
         final row = rows[i];
         final tipe = _cell(row, idxTipe).toUpperCase();
-        // Abaikan ID Yahoo Messenger (YM) karena bukan nomor telepon/WA
         if (tipe == 'YM') continue;
 
         final kode = _cell(row, idxKode).toUpperCase();
@@ -960,7 +1023,11 @@ class BillingDbHelper {
       final rows = entry.value;
       if (rows.length < 2) continue;
 
-      final headerLine = rows.first.join(' ').toUpperCase();
+      final headerLine = rows
+          .take(5)
+          .map((r) => r.join(' '))
+          .join(' ')
+          .toUpperCase();
 
       if (nameUpper.contains('MASTER') ||
           (headerLine.contains('LIMIT SALDO') && headerLine.contains('SALDO'))) {
@@ -984,34 +1051,76 @@ class BillingDbHelper {
   }
 
   // ==========================================================================
-  // 5. CATATAN FOLLOW-UP & JANJI BAYAR (PERMANEN PER ID RS)
+  // 5. CATATAN FOLLOW-UP & JANJI BAYAR + PILIHAN REKAP FOLLOW-UP
   // ==========================================================================
   Future<void> addFollowUpNote({
     required String kodeRs,
     required String statusFollowup,
     required String janjiBayarDate,
     required String catatan,
+    bool alsoAddToRekap = true,
   }) async {
     final db = await instance.database;
-    final now = DateTime.now();
-    final d = now.day.toString().padLeft(2, '0');
-    final m = now.month.toString().padLeft(2, '0');
-    final h = now.hour.toString().padLeft(2, '0');
-    final min = now.minute.toString().padLeft(2, '0');
-    final timestamp = '$d/$m/${now.year} $h.$min';
+    final upperKode = kodeRs.toUpperCase();
+    final timestamp = _nowTimestamp();
 
     await db.insert('reseller_notes', {
-      'kode_rs': kodeRs.toUpperCase(),
+      'kode_rs': upperKode,
       'status_followup': statusFollowup,
       'janji_bayar_date': janjiBayarDate,
       'catatan': catatan,
       'created_at': timestamp,
     });
+
+    if (alsoAddToRekap) {
+      await db.insert(
+        'rekap_items',
+        {'kode_rs': upperKode, 'added_at': timestamp},
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
   }
 
   Future<void> deleteFollowUpNote(int id) async {
     final db = await instance.database;
     await db.delete('reseller_notes', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> setRekapStatus(String kodeRs, bool inRekap) async {
+    final db = await instance.database;
+    final upper = kodeRs.toUpperCase();
+    if (inRekap) {
+      await db.insert(
+        'rekap_items',
+        {'kode_rs': upper, 'added_at': _nowTimestamp()},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } else {
+      await db.delete('rekap_items', where: 'kode_rs = ?', whereArgs: [upper]);
+    }
+  }
+
+  Future<void> addMultipleToRekap(Iterable<String> kodeList) async {
+    final db = await instance.database;
+    final timestamp = _nowTimestamp();
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final kode in kodeList) {
+        final upper = kode.trim().toUpperCase();
+        if (upper.isEmpty) continue;
+        batch.insert(
+          'rekap_items',
+          {'kode_rs': upper, 'added_at': timestamp},
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<void> clearRekapItems() async {
+    final db = await instance.database;
+    await db.delete('rekap_items');
   }
 
   Future<List<FollowUpNote>> getNotesForRs(String kodeRs) async {
@@ -1065,6 +1174,11 @@ class BillingDbHelper {
     );
     final phoneRows = await db.query('reseller_phones');
     final noteRows = await db.query('reseller_notes', orderBy: 'id DESC');
+    final rekapRows = await db.query('rekap_items');
+
+    final Set<String> rekapSet = {
+      for (final row in rekapRows) row['kode_rs'].toString().toUpperCase()
+    };
 
     final Map<String, Map<String, dynamic>> latestValidDeposit = {};
     for (final d in depRows) {
@@ -1137,6 +1251,7 @@ class BillingDbHelper {
         daysSinceLastDeposit: diffDays,
         phones: phoneMap[kode] ?? [],
         latestNote: latestNoteMap[kode],
+        isInRekap: rekapSet.contains(kode.toUpperCase()),
       );
     }).toList();
   }
@@ -1164,7 +1279,6 @@ class BillingDbHelper {
         .toList();
   }
 
-  /// Seluruh mutasi deposit untuk Tab 2 (Histori Deposit)
   Future<List<DepositRecord>> getAllDepositRecords() async {
     final db = await instance.database;
     final maps = await db.rawQuery('''
@@ -1189,7 +1303,6 @@ class BillingDbHelper {
         .toList();
   }
 
-  /// Seluruh nomor pengirim untuk Tab 3 (No. Pengirim)
   Future<List<PhoneRecord>> getAllPhoneRecords() async {
     final db = await instance.database;
     final maps = await db.rawQuery('''
