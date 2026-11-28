@@ -1,0 +1,583 @@
+import 'package:excel/excel.dart' as xls;
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'services/rs_billing_engine.dart';
+
+void main() {
+  runApp(const CekTagihanRsApp());
+}
+
+String formatRupiah(int amount) {
+  final isNeg = amount < 0;
+  final digits = amount.abs().toString();
+  final buffer = StringBuffer();
+  for (int i = 0; i < digits.length; i++) {
+    if (i > 0 && (digits.length - i) % 3 == 0) {
+      buffer.write('.');
+    }
+    buffer.write(digits[i]);
+  }
+  return '${isNeg ? "-Rp " : "Rp "}${buffer.toString()}';
+}
+
+class CekTagihanRsApp extends StatelessWidget {
+  const CekTagihanRsApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Cek Tagihan RS',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
+        useMaterial3: true,
+      ),
+      home: const BillingHomeScreen(),
+    );
+  }
+}
+
+class BillingHomeScreen extends StatefulWidget {
+  const BillingHomeScreen({super.key});
+
+  @override
+  State<BillingHomeScreen> createState() => _BillingHomeScreenState();
+}
+
+class _BillingHomeScreenState extends State<BillingHomeScreen> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  List<ResellerSummary> _allData = [];
+  List<ResellerSummary> _filteredData = [];
+  bool _onlyOverdue7Days = false;
+  bool _onlyHasDebt = false;
+  bool _isLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadData();
+  }
+
+  Future<void> _loadData() async {
+    setState(() => _isLoading = true);
+    final list = await BillingDbHelper.instance.getAllResellerSummaries();
+    if (!mounted) return;
+    setState(() {
+      _allData = list;
+      _isLoading = false;
+    });
+    _applyFilter();
+  }
+
+  void _applyFilter() {
+    final q = _searchCtrl.text.trim().toLowerCase();
+    setState(() {
+      _filteredData = _allData.where((item) {
+        if (_onlyOverdue7Days && !item.isOverdue7Days) return false;
+        if (_onlyHasDebt && item.tagihan <= 0) return false;
+        if (q.isEmpty) return true;
+        return item.kode.toLowerCase().contains(q) ||
+            item.nama.toLowerCase().contains(q) ||
+            item.kodeUpline.toLowerCase().contains(q) ||
+            item.phones.any((p) => p.contains(q));
+      }).toList();
+    });
+  }
+
+  Future<void> _pickAndImportExcel(int importType) async {
+    // importType: 1 = Master RS, 2 = Histori Deposit, 3 = Data Pengirim/Telp
+    Navigator.pop(context); // tutup drawer
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx'],
+    );
+    if (result == null || result.files.single.path == null) return;
+
+    final filePath = result.files.single.path!;
+    final bytes = File(filePath).readAsBytesSync();
+    final workbook = xls.Excel.decodeBytes(bytes);
+    final sheets = workbook.tables.keys.toList();
+
+    String? chosenSheet = sheets.first;
+    if (sheets.length > 1 && mounted) {
+      chosenSheet = await showDialog<String>(
+        context: context,
+        builder: (ctx) => SimpleDialog(
+          title: const Text('Pilih Tab / Sheet Excel'),
+          children: sheets
+              .map((s) => SimpleDialogOption(
+                    onPressed: () => Navigator.pop(ctx, s),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Text(s, style: const TextStyle(fontSize: 16)),
+                    ),
+                  ))
+              .toList(),
+        ),
+      );
+      if (chosenSheet == null) return;
+    }
+
+    setState(() => _isLoading = true);
+    String msg = '';
+    try {
+      if (importType == 1) {
+        msg = await BillingDbHelper.instance
+            .importMasterRsExcel(filePath, sheetName: chosenSheet);
+      } else if (importType == 2) {
+        msg = await BillingDbHelper.instance
+            .importDepositExcel(filePath, sheetName: chosenSheet);
+      } else {
+        msg = await BillingDbHelper.instance
+            .importPhonesExcel(filePath, sheetName: chosenSheet);
+      }
+    } catch (e) {
+      msg = 'Gagal membaca Excel: $e';
+    }
+
+    await _loadData();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 4)),
+    );
+  }
+
+  Color _statusColor(String status) {
+    final s = status.toUpperCase();
+    if (s.contains('SUSPEND') || s.contains('BLOKIR')) return Colors.red;
+    if (s.contains('NON') || s.contains('TIDAK') || s.contains('PASIF')) {
+      return Colors.grey.shade700;
+    }
+    return Colors.green.shade700;
+  }
+
+  Future<void> _callPhone(String phone) async {
+    final uri = Uri.parse('tel:$phone');
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri);
+    }
+  }
+
+  Future<void> _openWhatsApp(String phone, ResellerSummary rs) async {
+    String waNum = phone;
+    if (waNum.startsWith('0')) {
+      waNum = '62${waNum.substring(1)}';
+    }
+    final text = Uri.encodeComponent(
+      'Halo ${rs.nama} (${rs.kode}), info tagihan saldo terpakai saat ini sebesar ${formatRupiah(rs.tagihan)}. Mohon konfirmasi pembayarannya ya. Terima kasih.',
+    );
+    final uri = Uri.parse('https://wa.me/$waNum?text=$text');
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  void _openRsDetail(ResellerSummary rs) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.85,
+        maxChildSize: 0.95,
+        builder: (_, scrollCtrl) => FutureBuilder<List<DepositRecord>>(
+          future: BillingDbHelper.instance.getDepositHistoryForRs(rs.kode),
+          builder: (context, snapshot) {
+            final deposits = snapshot.data ?? [];
+            return ListView(
+              controller: scrollCtrl,
+              padding: const EdgeInsets.all(16),
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${rs.kode} • ${rs.nama}',
+                            style: const TextStyle(
+                                fontSize: 18, fontWeight: FontWeight.bold),
+                          ),
+                          Text('Upline: ${rs.kodeUpline} | Grup: ${rs.keterangan}'),
+                        ],
+                      ),
+                    ),
+                    Chip(
+                      label: Text(
+                        rs.status,
+                        style: const TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.bold),
+                      ),
+                      backgroundColor: _statusColor(rs.status),
+                    ),
+                  ],
+                ),
+                const Divider(height: 24),
+                Card(
+                  color: rs.tagihan > 0
+                      ? Colors.red.shade50
+                      : Colors.green.shade50,
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Tagihan (Saldo Minus):',
+                                style: TextStyle(fontWeight: FontWeight.bold)),
+                            Text(
+                              formatRupiah(rs.tagihan),
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                                color: rs.tagihan > 0
+                                    ? Colors.red.shade900
+                                    : Colors.green.shade800,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Saldo Saat Ini:'),
+                            Text(formatRupiah(rs.saldo)),
+                          ],
+                        ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Limit Saldo:'),
+                            Text(formatRupiah(rs.limitSaldo)),
+                          ],
+                        ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Deposit Valid Terakhir:'),
+                            Text(
+                              rs.lastValidDepositDate != null
+                                  ? '${rs.lastValidDepositDate} (${rs.daysSinceLastDeposit ?? 0} hari lalu)'
+                                  : 'Belum ada data deposit',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: rs.isOverdue7Days
+                                    ? Colors.red.shade800
+                                    : Colors.black87,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Nomor Pengirim / Telepon Terdaftar:',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                ),
+                const SizedBox(height: 6),
+                if (rs.phones.isEmpty)
+                  const Text(
+                    'Belum ada nomor HP (Impor dari menu Data Pengirim / No. Telp).',
+                    style: TextStyle(color: Colors.grey, fontSize: 13),
+                  )
+                else
+                  ...rs.phones.map((phone) => Card(
+                        child: ListTile(
+                          dense: true,
+                          leading: const Icon(Icons.phone_android),
+                          title: Text(phone,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold)),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon:
+                                    const Icon(Icons.call, color: Colors.blue),
+                                tooltip: 'Telepon',
+                                onPressed: () => _callPhone(phone),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.chat,
+                                    color: Colors.green),
+                                tooltip: 'Kirim WA Tagihan',
+                                onPressed: () => _openWhatsApp(phone, rs),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )),
+                const SizedBox(height: 16),
+                const Text(
+                  'Histori Deposit (Otomatis Filter Penarikan):',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                ),
+                const SizedBox(height: 6),
+                if (snapshot.connectionState == ConnectionState.waiting)
+                  const Center(child: CircularProgressIndicator())
+                else if (deposits.isEmpty)
+                  const Text(
+                    'Belum ada histori deposit untuk ID RS ini.',
+                    style: TextStyle(color: Colors.grey, fontSize: 13),
+                  )
+                else
+                  ...deposits.map((d) => ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          d.isValid ? Icons.check_circle : Icons.block,
+                          color: d.isValid ? Colors.green : Colors.orange,
+                        ),
+                        title: Text(
+                          '${formatRupiah(d.nominal)} • ${d.tanggalRaw}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            decoration: d.isValid
+                                ? null
+                                : TextDecoration.lineThrough,
+                            color: d.isValid ? Colors.black : Colors.grey,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${d.keterangan.isEmpty ? "-" : d.keterangan} ${d.isValid ? "" : "[DIABAIKAN / DITARIK]"}',
+                        ),
+                      )),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final overdueCount = _allData.where((e) => e.isOverdue7Days).length;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Cek Data & Tagihan RS'),
+        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
+      ),
+      drawer: Drawer(
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: [
+            DrawerHeader(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primary,
+              ),
+              child: const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Icon(Icons.fact_check, color: Colors.white, size: 40),
+                  SizedBox(height: 8),
+                  Text(
+                    'Monitoring Piutang RS',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    'Impor Data Excel OtoMax',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.search),
+              title: const Text('Cek Tagihan & Cari ID RS'),
+              onTap: () => Navigator.pop(context),
+            ),
+            const Divider(),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              child: Text(
+                'IMPOR FILE EXCEL (.XLSX)',
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.grey),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.people_alt, color: Colors.indigo),
+              title: const Text('1. Impor Data Master RS'),
+              subtitle: const Text('Kode, Upline, Saldo, Limit, Status'),
+              onTap: () => _pickAndImportExcel(1),
+            ),
+            ListTile(
+              leading: const Icon(Icons.history_edu, color: Colors.teal),
+              title: const Text('2. Impor Histori Deposit'),
+              subtitle: const Text('Patokan tanggal deposit valid'),
+              onTap: () => _pickAndImportExcel(2),
+            ),
+            ListTile(
+              leading: const Icon(Icons.contact_phone, color: Colors.deepOrange),
+              title: const Text('3. Impor Pengirim / No. Telp'),
+              subtitle: const Text('Multi-nomor HP & WA per Kode RS'),
+              onTap: () => _pickAndImportExcel(3),
+            ),
+          ],
+        ),
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+            child: TextField(
+              controller: _searchCtrl,
+              onChanged: (_) => _applyFilter(),
+              decoration: InputDecoration(
+                hintText: 'Cari Kode RS (cth: BEP1531), Nama, Upline, atau HP...',
+                prefixIcon: const Icon(Icons.search),
+                border: const OutlineInputBorder(),
+                suffixIcon: _searchCtrl.text.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.clear),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          _applyFilter();
+                        },
+                      )
+                    : null,
+              ),
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                FilterChip(
+                  label: Text('Jatuh Tempo ≥ 7 Hari ($overdueCount)'),
+                  selected: _onlyOverdue7Days,
+                  selectedColor: Colors.red.shade100,
+                  onSelected: (v) {
+                    _onlyOverdue7Days = v;
+                    _applyFilter();
+                  },
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: const Text('Semua Saldo Minus'),
+                  selected: _onlyHasDebt,
+                  onSelected: (v) {
+                    _onlyHasDebt = v;
+                    _applyFilter();
+                  },
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 8),
+          Expanded(
+            child: _isLoading
+                ? const Center(child: CircularProgressIndicator())
+                : _filteredData.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            'Belum ada data RS yang cocok.\nBuka menu garis tiga (☰) di kiri atas untuk mengimpor file Excel OtoMax.',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        itemCount: _filteredData.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (context, index) {
+                          final rs = _filteredData[index];
+                          return ListTile(
+                            onTap: () => _openRsDetail(rs),
+                            title: Row(
+                              children: [
+                                Text(
+                                  rs.kode,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    rs.nama,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: _statusColor(rs.status),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Text(
+                                    rs.status,
+                                    style: const TextStyle(
+                                        color: Colors.white, fontSize: 11),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Upline: ${rs.kodeUpline} | Limit: ${formatRupiah(rs.limitSaldo)}',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      rs.tagihan > 0
+                                          ? 'Tagihan: ${formatRupiah(rs.tagihan)}'
+                                          : 'Saldo: ${formatRupiah(rs.saldo)}',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        color: rs.tagihan > 0
+                                            ? Colors.red.shade800
+                                            : Colors.green.shade800,
+                                      ),
+                                    ),
+                                    if (rs.daysSinceLastDeposit != null)
+                                      Text(
+                                        'Depo: ${rs.daysSinceLastDeposit} hr lalu',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: rs.isOverdue7Days
+                                              ? FontWeight.bold
+                                              : FontWeight.normal,
+                                          color: rs.isOverdue7Days
+                                              ? Colors.red
+                                              : Colors.grey.shade700,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
+      ),
+    );
+  }
+}
