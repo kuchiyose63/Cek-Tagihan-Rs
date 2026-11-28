@@ -63,6 +63,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
 
   DatabaseStats _stats =
       DatabaseStats(masterCount: 0, depositCount: 0, phoneCount: 0);
+  String? _selectedUpline; // null = Semua Upline, '' = Tanpa Upline
   bool _onlyOverdue7Days = false;
   bool _onlyHasDebt = false;
   bool _onlyHasNote = false;
@@ -92,8 +93,14 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       BillingDbHelper.instance.getStats(),
     ]);
     if (!mounted) return;
+    final loadedRs = results[0] as List<ResellerSummary>;
+    if (_selectedUpline != null &&
+        !loadedRs
+            .any((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline)) {
+      _selectedUpline = null;
+    }
     setState(() {
-      _allData = results[0] as List<ResellerSummary>;
+      _allData = loadedRs;
       _allDeposits = results[1] as List<DepositRecord>;
       _allPhones = results[2] as List<PhoneRecord>;
       _stats = results[3] as DatabaseStats;
@@ -108,6 +115,11 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     final q = _searchCtrl.text.trim().toLowerCase();
     setState(() {
       _filteredData = _allData.where((item) {
+        if (_selectedUpline != null) {
+          if (item.kodeUpline.trim().toUpperCase() != _selectedUpline) {
+            return false;
+          }
+        }
         if (_onlyOverdue7Days && !item.isOverdue7Days) return false;
         if (_onlyHasDebt && item.tagihan <= 0) return false;
         if (_onlyHasNote && item.latestNote == null) return false;
@@ -154,6 +166,173 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             p.label.toLowerCase().contains(q);
       }).toList();
     });
+  }
+
+  Map<String, String> _buildRsNameMap() {
+    final map = <String, String>{};
+    for (final rs in _allData) {
+      map[rs.kode.trim().toUpperCase()] = rs.nama;
+    }
+    return map;
+  }
+
+  Future<void> _showUplineFilterDialog() async {
+    final nameMap = _buildRsNameMap();
+    final counts = <String, int>{};
+    for (final rs in _allData) {
+      final up = rs.kodeUpline.trim().toUpperCase();
+      counts[up] = (counts[up] ?? 0) + 1;
+    }
+
+    final entries = counts.entries.toList()
+      ..sort((a, b) {
+        final cmp = b.value.compareTo(a.value);
+        if (cmp != 0) return cmp;
+        return a.key.compareTo(b.key);
+      });
+
+    final dialogSearchCtrl = TextEditingController();
+
+    final picked = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final q = dialogSearchCtrl.text.trim().toLowerCase();
+          final filteredEntries = entries.where((e) {
+            if (q.isEmpty) return true;
+            final label = e.key.isEmpty ? 'tanpa upline' : e.key.toLowerCase();
+            final upName = (nameMap[e.key] ?? '').toLowerCase();
+            return label.contains(q) || upName.contains(q);
+          }).toList();
+
+          return AlertDialog(
+            title: const Text(
+              'Filter Berdasarkan Upline',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            content: SizedBox(
+              width: double.maxFinite,
+              height: 400,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: dialogSearchCtrl,
+                    onChanged: (_) => setDialogState(() {}),
+                    decoration: InputDecoration(
+                      hintText: 'Cari kode atau nama upline...',
+                      prefixIcon: const Icon(Icons.search, size: 20),
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                      suffixIcon: dialogSearchCtrl.text.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.clear, size: 18),
+                              onPressed: () {
+                                dialogSearchCtrl.clear();
+                                setDialogState(() {});
+                              },
+                            )
+                          : null,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ListView.separated(
+                      itemCount: filteredEntries.length + 1,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (_, index) {
+                        if (index == 0) {
+                          final isSel = _selectedUpline == null;
+                          return ListTile(
+                            dense: true,
+                            leading: Icon(
+                              isSel
+                                  ? Icons.radio_button_checked
+                                  : Icons.radio_button_off,
+                              color: isSel ? Colors.indigo : Colors.grey,
+                            ),
+                            title: const Text(
+                              'Semua Upline',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                            trailing: Text(
+                              '${_allData.length} RS',
+                              style: const TextStyle(
+                                  fontSize: 12, color: Colors.black54),
+                            ),
+                            onTap: () => Navigator.pop(ctx, '__ALL__'),
+                          );
+                        }
+
+                        final item = filteredEntries[index - 1];
+                        final code = item.key;
+                        final count = item.value;
+                        final upName = nameMap[code] ?? '';
+                        final isSel = _selectedUpline == code;
+
+                        return ListTile(
+                          dense: true,
+                          leading: Icon(
+                            isSel
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_off,
+                            color: isSel ? Colors.indigo : Colors.grey,
+                          ),
+                          title: Text(
+                            code.isEmpty ? '(Tanpa Upline)' : code,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          subtitle: upName.isNotEmpty
+                              ? Text(
+                                  upName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                )
+                              : null,
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.indigo.shade50,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              '$count RS',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.indigo,
+                              ),
+                            ),
+                          ),
+                          onTap: () => Navigator.pop(ctx, code),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Tutup'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    dialogSearchCtrl.dispose();
+
+    if (picked != null) {
+      setState(() {
+        _selectedUpline = (picked == '__ALL__') ? null : picked;
+      });
+      _applyFilter();
+    }
   }
 
   ResellerSummary _findOrBuildRs(String kodeRs, {String namaRs = ''}) {
@@ -211,7 +390,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: const Text(
-                    'Versi 1.3.1 • OtoMax Collection Tool',
+                    'Versi 1.3.2 • OtoMax Collection Tool',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -256,7 +435,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
               const SizedBox(height: 4),
               const Text(
                 '• Membaca file ekspor OtoMax (.xlsx, .xls, .csv) secara offline.\n'
-                '• Memisahkan status Akun (AKTIF/NONAKTIF) dan status SUSPEND (blokir transaksi).\n'
+                '• Filter khusus Upline, status Akun (AKTIF/NONAKTIF), dan status SUSPEND.\n'
                 '• Menyaring mutasi penarikan (tarik/ditarik/batal) untuk deteksi jatuh tempo ≥ 7 hari.\n'
                 '• Panggilan & Chat langsung via WhatsApp disertai catatan follow-up & janji bayar permanen.',
                 style: TextStyle(fontSize: 12.5, height: 1.4),
@@ -797,7 +976,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                                'Upline: ${rs.kodeUpline} | Pemilik: ${rs.namaPemilik}'),
+                                'Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline} | Pemilik: ${rs.namaPemilik}'),
                             if (rs.keterangan.isNotEmpty &&
                                 rs.keterangan != '-')
                               Text(
@@ -1071,9 +1250,24 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   // TAB 1: CEK TAGIHAN RS
   // ==========================================================================
   Widget _buildCekTagihanTab() {
-    final overdueCount = _allData.where((e) => e.isOverdue7Days).length;
-    final notedCount = _allData.where((e) => e.latestNote != null).length;
-    final suspendCount = _allData.where((e) => e.isSuspend).length;
+    final baseScope = _selectedUpline == null
+        ? _allData
+        : _allData
+            .where((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline)
+            .toList();
+    final overdueCount = baseScope.where((e) => e.isOverdue7Days).length;
+    final notedCount = baseScope.where((e) => e.latestNote != null).length;
+    final suspendCount = baseScope.where((e) => e.isSuspend).length;
+
+    String uplineName = '';
+    if (_selectedUpline != null && _selectedUpline!.isNotEmpty) {
+      for (final rs in _allData) {
+        if (rs.kode.trim().toUpperCase() == _selectedUpline) {
+          uplineName = rs.nama;
+          break;
+        }
+      }
+    }
 
     return Column(
       children: [
@@ -1100,13 +1294,63 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             ),
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+          child: InkWell(
+            onTap: _allData.isEmpty ? null : _showUplineFilterDialog,
+            borderRadius: BorderRadius.circular(4),
+            child: InputDecorator(
+              decoration: InputDecoration(
+                prefixIcon: Icon(
+                  Icons.account_tree_outlined,
+                  color: _selectedUpline != null ? Colors.indigo : null,
+                ),
+                border: const OutlineInputBorder(),
+                isDense: true,
+                filled: _selectedUpline != null,
+                fillColor:
+                    _selectedUpline != null ? Colors.indigo.shade50 : null,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                suffixIcon: _selectedUpline != null
+                    ? IconButton(
+                        icon: const Icon(Icons.clear, size: 20),
+                        tooltip: 'Hapus Filter Upline',
+                        onPressed: () {
+                          setState(() => _selectedUpline = null);
+                          _applyFilter();
+                        },
+                      )
+                    : const Icon(Icons.arrow_drop_down),
+              ),
+              child: Text(
+                _selectedUpline == null
+                    ? 'Filter Upline: Semua Upline'
+                    : _selectedUpline!.isEmpty
+                        ? 'Upline: (Tanpa Upline)'
+                        : 'Upline: $_selectedUpline${uplineName.isNotEmpty ? " • $uplineName" : ""}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: _selectedUpline != null
+                      ? FontWeight.bold
+                      : FontWeight.normal,
+                  color: _selectedUpline != null
+                      ? Colors.indigo.shade900
+                      : Colors.black87,
+                ),
+              ),
+            ),
+          ),
+        ),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Row(
             children: [
               FilterChip(
-                label: Text('Semua RS (${_allData.length})'),
+                label: Text('Semua RS (${baseScope.length})'),
                 selected: !_onlyOverdue7Days &&
                     !_onlyHasDebt &&
                     !_onlyHasNote &&
@@ -1217,7 +1461,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Upline: ${rs.kodeUpline} | Pemilik: ${rs.namaPemilik} | Limit: ${formatRupiah(rs.limitSaldo)}',
+                                'Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline} | Pemilik: ${rs.namaPemilik} | Limit: ${formatRupiah(rs.limitSaldo)}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 12),
@@ -1696,7 +1940,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 leading:
                     const Icon(Icons.info_outline, color: Colors.blueGrey),
                 title: const Text('Tentang Aplikasi & Pembuat'),
-                subtitle: const Text('v1.3.1 • Tuwuh Widadi'),
+                subtitle: const Text('v1.3.2 • Tuwuh Widadi'),
                 onTap: () => _showAboutAppDialog(fromDrawer: true),
               ),
             ],
