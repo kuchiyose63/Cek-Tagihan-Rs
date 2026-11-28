@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:excel/excel.dart';
 import 'package:path/path.dart';
@@ -125,7 +126,7 @@ class BillingDbHelper {
   }
 
   // ==========================================================================
-  // EKSTRAKTOR SEL EXCEL v4 (AMAN UNTUK SEMUA TIPE CELLVALUE)
+  // UNIVERSAL PARSER SPREADSHEET (.XLSX, .XLS HTML/TEKS OTOMAX, .CSV)
   // ==========================================================================
   static String _extractTextSpan(dynamic span) {
     if (span == null) return '';
@@ -173,34 +174,178 @@ class BillingDbHelper {
     }
   }
 
-  static int cellToInt(Data? cell) {
-    final val = cell?.value;
-    if (val == null) return 0;
-    switch (val) {
-      case IntCellValue():
-        return val.value;
-      case DoubleCellValue():
-        return val.value.round();
-      default:
-        String str = cellToString(cell);
-        if (str.isEmpty) return 0;
-        str = str.replaceAll('.', '').replaceAll(',', '').replaceAll(' ', '');
-        return int.tryParse(str) ?? 0;
+  /// Mengubah berbagai format spreadsheet (.xlsx, .xls HTML/TSV, .csv) menjadi Map<NamaSheet, Baris>
+  static Map<String, List<List<String>>> parseSpreadsheetBytes(
+    Uint8List bytes,
+    String fileName,
+  ) {
+    if (bytes.isEmpty) {
+      throw Exception('File kosong (0 byte).');
     }
+
+    // 1. Cek signature ZIP (PK\x03\x04) -> Format standar .XLSX
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x50 &&
+        bytes[1] == 0x4B &&
+        bytes[2] == 0x03 &&
+        bytes[3] == 0x04) {
+      final workbook = Excel.decodeBytes(bytes);
+      final Map<String, List<List<String>>> result = {};
+      for (final entry in workbook.tables.entries) {
+        final rows = entry.value.rows
+            .map((r) => r.map((c) => cellToString(c)).toList())
+            .where((r) => r.any((cell) => cell.isNotEmpty))
+            .toList();
+        if (rows.isNotEmpty) {
+          result[entry.key] = rows;
+        }
+      }
+      return result;
+    }
+
+    // 2. Cek signature OLE2 (D0 CF 11 E0) -> Excel biner lama 97-2003
+    if (bytes.length >= 4 &&
+        bytes[0] == 0xD0 &&
+        bytes[1] == 0xCF &&
+        bytes[2] == 0x11 &&
+        bytes[3] == 0xE0) {
+      throw Exception(
+        'File "$fileName" menggunakan format biner Excel 97-2003 (.xls lama).\n'
+        'Buka file ini di WPS Office / Excel lalu pilih "Simpan Sebagai (Save As)" ke format .xlsx atau .csv.',
+      );
+    }
+
+    // 3. Dekode sebagai teks (ekspor .xls HTML table OtoMax, .csv, atau .tsv)
+    String content = utf8.decode(bytes, allowMalformed: true);
+    if (content.startsWith('\uFEFF')) {
+      content = content.substring(1); // hapus UTF-8 BOM
+    }
+
+    final lowerPreview = content.length > 2000
+        ? content.substring(0, 2000).toLowerCase()
+        : content.toLowerCase();
+
+    // 3a. Format HTML Table (.xls ekspor standar OtoMax / DevExpress)
+    if (lowerPreview.contains('<table') || lowerPreview.contains('<tr')) {
+      final rows = _parseHtmlTableRows(content);
+      if (rows.isEmpty) {
+        throw Exception('Tabel HTML di dalam file "$fileName" kosong.');
+      }
+      return {'Sheet1': rows};
+    }
+
+    // 3b. Format CSV / TSV / Semicolon
+    final rows = _parseDelimitedTextRows(content);
+    if (rows.isEmpty) {
+      throw Exception('Tidak ada baris data terbaca dari file "$fileName".');
+    }
+    return {'Sheet1': rows};
   }
 
-  static DateTime? cellToDate(Data? cell) {
-    final val = cell?.value;
-    if (val == null) return null;
-    if (val is DateCellValue) {
-      return DateTime(val.year, val.month, val.day);
+  static List<List<String>> _parseHtmlTableRows(String html) {
+    final List<List<String>> rows = [];
+    final trRegex = RegExp(r'<tr[^>]*>(.*?)</tr>', caseSensitive: false, dotAll: true);
+    final tdRegex = RegExp(r'<t[dh][^>]*>(.*?)</t[dh]>', caseSensitive: false, dotAll: true);
+    final tagRegex = RegExp(r'<[^>]*>');
+
+    for (final trMatch in trRegex.allMatches(html)) {
+      final trContent = trMatch.group(1) ?? '';
+      final List<String> cells = [];
+      for (final tdMatch in tdRegex.allMatches(trContent)) {
+        String cellText = (tdMatch.group(1) ?? '')
+            .replaceAll(tagRegex, ' ')
+            .replaceAll('&nbsp;', ' ')
+            .replaceAll('&amp;', '&')
+            .replaceAll('&lt;', '<')
+            .replaceAll('&gt;', '>')
+            .replaceAll('&quot;', '"')
+            .replaceAll('&#39;', "'")
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        cells.add(cellText);
+      }
+      if (cells.isNotEmpty && cells.any((c) => c.isNotEmpty)) {
+        rows.add(cells);
+      }
     }
-    if (val is DateTimeCellValue) {
-      return DateTime(val.year, val.month, val.day, val.hour, val.minute);
+    return rows;
+  }
+
+  static List<List<String>> _parseDelimitedTextRows(String text) {
+    final lines = text.split(RegExp(r'\r?\n')).where((l) => l.trim().isNotEmpty).toList();
+    if (lines.isEmpty) return [];
+
+    // Deteksi otomatis pemisah kolom dari baris header (Tab, Titik Koma, atau Koma)
+    final headerLine = lines.first;
+    int tabCount = '\t'.allMatches(headerLine).length;
+    int semiCount = ';'.allMatches(headerLine).length;
+    int commaCount = ','.allMatches(headerLine).length;
+
+    String delimiter = ',';
+    if (tabCount >= semiCount && tabCount >= commaCount && tabCount > 0) {
+      delimiter = '\t';
+    } else if (semiCount >= commaCount && semiCount > 0) {
+      delimiter = ';';
     }
 
-    final s = cellToString(cell);
+    final List<List<String>> rows = [];
+    for (final line in lines) {
+      final List<String> cells = [];
+      final StringBuffer current = StringBuffer();
+      bool inQuotes = false;
+
+      for (int i = 0; i < line.length; i++) {
+        final ch = line[i];
+        if (ch == '"') {
+          if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
+            current.write('"');
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch == delimiter && !inQuotes) {
+          cells.add(current.toString().trim());
+          current.clear();
+        } else {
+          current.write(ch);
+        }
+      }
+      cells.add(current.toString().trim());
+      if (cells.any((c) => c.isNotEmpty)) {
+        rows.add(cells);
+      }
+    }
+    return rows;
+  }
+
+  static int parseOtomaxNumber(String raw) {
+    String str = raw.trim();
+    if (str.isEmpty) return 0;
+    str = str.replaceAll(RegExp(r'[Rr][Pp]'), '').replaceAll(' ', '');
+
+    // Format desimal titik 1-2 digit di akhir (contoh: -50563375.0 atau 1500.50)
+    if (RegExp(r'^-?\d+\.\d{1,2}$').hasMatch(str)) {
+      return double.tryParse(str)?.round() ?? 0;
+    }
+    // Format desimal koma 1-2 digit di akhir (contoh: -50563375,00)
+    if (RegExp(r'^-?\d+,\d{1,2}$').hasMatch(str)) {
+      return double.tryParse(str.replaceAll(',', '.'))?.round() ?? 0;
+    }
+
+    // Hapus pemisah ribuan titik/koma (contoh: -50.563.375 -> -50563375)
+    str = str.replaceAll('.', '').replaceAll(',', '');
+    return int.tryParse(str) ?? 0;
+  }
+
+  static DateTime? parseOtomaxDate(String raw) {
+    final s = raw.trim();
     if (s.isEmpty) return null;
+
+    // Jika angka serial tanggal Excel (contoh: 46352 atau 46352.85)
+    final serialNum = double.tryParse(s);
+    if (serialNum != null && serialNum > 30000 && serialNum < 80000) {
+      return DateTime(1899, 12, 30).add(Duration(days: serialNum.floor()));
+    }
 
     final isoTry = DateTime.tryParse(s);
     if (isoTry != null) return isoTry;
@@ -210,12 +355,17 @@ class BillingDbHelper {
     if (sep.isNotEmpty) {
       final parts = datePart.split(sep);
       if (parts.length == 3) {
-        final d = int.tryParse(parts[0]);
-        final m = int.tryParse(parts[1]);
-        final y = int.tryParse(parts[2]);
-        if (d != null && m != null && y != null) {
-          final fullYear = y < 100 ? 2000 + y : y;
-          return DateTime(fullYear, m, d);
+        final p0 = int.tryParse(parts[0]);
+        final p1 = int.tryParse(parts[1]);
+        final p2 = int.tryParse(parts[2]);
+        if (p0 != null && p1 != null && p2 != null) {
+          // Format YYYY-MM-DD
+          if (parts[0].length == 4) {
+            return DateTime(p0, p1, p2);
+          }
+          // Format DD/MM/YYYY
+          final fullYear = p2 < 100 ? 2000 + p2 : p2;
+          return DateTime(fullYear, p1, p0);
         }
       }
     }
@@ -250,28 +400,20 @@ class BillingDbHelper {
     return true;
   }
 
-  String _rowStr(List<Data?> row, int idx) {
+  String _cell(List<String> row, int idx) {
     if (idx < 0 || idx >= row.length) return '';
-    return cellToString(row[idx]);
+    return row[idx].trim();
   }
 
   // ==========================================================================
-  // 1. IMPOR EXCEL MASTER RS (DARI BYTES)
+  // 1. IMPOR MASTER RS
   // ==========================================================================
-  Future<String> importMasterRsBytes(Uint8List bytes, {String? sheetName}) async {
-    final excel = Excel.decodeBytes(bytes);
-    if (excel.tables.isEmpty) {
-      throw Exception('File Excel tidak memiliki sheet yang terbaca.');
-    }
-    final targetSheet = sheetName ?? excel.tables.keys.first;
-    final table = excel.tables[targetSheet];
-    if (table == null || table.rows.length < 2) {
-      throw Exception('Sheet "$targetSheet" kosong atau hanya berisi header.');
+  Future<String> importMasterRsRows(List<List<String>> rows, String sheetName) async {
+    if (rows.length < 2) {
+      throw Exception('Sheet "$sheetName" kosong atau hanya berisi judul kolom.');
     }
 
-    final headers = table.rows.first
-        .map((c) => cellToString(c).toLowerCase())
-        .toList();
+    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
 
     int idxStatus = headers.indexWhere((h) => h.contains('status'));
     int idxUpline = headers.indexWhere((h) => h.contains('upline'));
@@ -310,12 +452,12 @@ class BillingDbHelper {
 
     await db.transaction((txn) async {
       await txn.delete('resellers');
-      for (int i = 1; i < table.rows.length; i++) {
-        final row = table.rows[i];
-        final kode = _rowStr(row, idxKode).toUpperCase();
+      for (int i = 1; i < rows.length; i++) {
+        final row = rows[i];
+        final kode = _cell(row, idxKode).toUpperCase();
         if (kode.isEmpty) continue;
 
-        final rawStatus = idxStatus >= 0 ? _rowStr(row, idxStatus).toUpperCase() : 'AKTIF';
+        final rawStatus = idxStatus >= 0 ? _cell(row, idxStatus).toUpperCase() : 'AKTIF';
         final statusClean = rawStatus.isEmpty ? 'AKTIF' : rawStatus;
 
         await txn.insert(
@@ -323,13 +465,13 @@ class BillingDbHelper {
           {
             'kode': kode,
             'status': statusClean,
-            'kode_upline': _rowStr(row, idxUpline).toUpperCase(),
-            'nama': _rowStr(row, idxNama),
-            'limit_saldo': (idxLimit >= 0 && idxLimit < row.length) ? cellToInt(row[idxLimit]) : 0,
-            'saldo': (idxSaldo >= 0 && idxSaldo < row.length) ? cellToInt(row[idxSaldo]) : 0,
-            'nama_pemilik': _rowStr(row, idxPemilik),
-            'keterangan': _rowStr(row, idxKet),
-            'tgl_aktivitas': _rowStr(row, idxAktivitas),
+            'kode_upline': _cell(row, idxUpline).toUpperCase(),
+            'nama': _cell(row, idxNama),
+            'limit_saldo': parseOtomaxNumber(_cell(row, idxLimit)),
+            'saldo': parseOtomaxNumber(_cell(row, idxSaldo)),
+            'nama_pemilik': _cell(row, idxPemilik),
+            'keterangan': _cell(row, idxKet),
+            'tgl_aktivitas': _cell(row, idxAktivitas),
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
@@ -338,29 +480,21 @@ class BillingDbHelper {
     });
 
     if (importedCount == 0) {
-      throw Exception('0 baris berhasil dibaca dari "$targetSheet". Pastikan kolom "Kode" tersedia.');
+      throw Exception('0 baris terbaca dari "$sheetName". Pastikan kolom "Kode" tersedia.');
     }
 
-    return 'Berhasil mengimpor $importedCount akun Master RS dari sheet "$targetSheet".';
+    return 'Berhasil mengimpor $importedCount akun Master RS ($sheetName).';
   }
 
   // ==========================================================================
-  // 2. IMPOR EXCEL HISTORI DEPOSIT (DARI BYTES)
+  // 2. IMPOR HISTORI DEPOSIT
   // ==========================================================================
-  Future<String> importDepositBytes(Uint8List bytes, {String? sheetName}) async {
-    final excel = Excel.decodeBytes(bytes);
-    if (excel.tables.isEmpty) {
-      throw Exception('File Excel tidak memiliki sheet.');
-    }
-    final targetSheet = sheetName ?? excel.tables.keys.first;
-    final table = excel.tables[targetSheet];
-    if (table == null || table.rows.length < 2) {
-      throw Exception('Sheet "$targetSheet" kosong.');
+  Future<String> importDepositRows(List<List<String>> rows, String sheetName) async {
+    if (rows.length < 2) {
+      throw Exception('Sheet "$sheetName" kosong.');
     }
 
-    final headers = table.rows.first
-        .map((c) => cellToString(c).toLowerCase())
-        .toList();
+    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
 
     int idxKode = headers.indexWhere((h) => h.contains('kode') || h.contains('reseller') || h == 'id');
     int idxTgl = headers.indexWhere((h) => h.contains('tgl') || h.contains('tanggal') || h.contains('waktu'));
@@ -378,18 +512,17 @@ class BillingDbHelper {
 
     await db.transaction((txn) async {
       await txn.delete('deposit_history');
-      for (int i = 1; i < table.rows.length; i++) {
-        final row = table.rows[i];
-        final kode = _rowStr(row, idxKode).toUpperCase();
+      for (int i = 1; i < rows.length; i++) {
+        final row = rows[i];
+        final kode = _cell(row, idxKode).toUpperCase();
         if (kode.isEmpty) continue;
 
-        final dateCell = idxTgl < row.length ? row[idxTgl] : null;
-        final rawDateStr = cellToString(dateCell);
-        final parsedDt = cellToDate(dateCell);
+        final rawDateStr = _cell(row, idxTgl);
+        final parsedDt = parseOtomaxDate(rawDateStr);
         final isoStr = parsedDt != null ? parsedDt.toIso8601String() : '';
 
-        final nominal = idxNominal < row.length ? cellToInt(row[idxNominal]) : 0;
-        final ket = _rowStr(row, idxKet);
+        final nominal = parseOtomaxNumber(_cell(row, idxNominal));
+        final ket = _cell(row, idxKet);
         final valid = isDepositValid(nominal, ket);
 
         await txn.insert('deposit_history', {
@@ -407,29 +540,21 @@ class BillingDbHelper {
     });
 
     if (totalRows == 0) {
-      throw Exception('0 mutasi deposit terbaca dari sheet "$targetSheet".');
+      throw Exception('0 mutasi deposit terbaca dari "$sheetName".');
     }
 
-    return 'Berhasil mengimpor $totalRows mutasi deposit ($validRows deposit valid, ${totalRows - validRows} ditarik/batal).';
+    return 'Berhasil mengimpor $totalRows mutasi deposit ($validRows deposit valid,${totalRows - validRows} ditarik/batal).';
   }
 
   // ==========================================================================
-  // 3. IMPOR EXCEL DATA PENGIRIM / NO. TELP RS (DARI BYTES)
+  // 3. IMPOR DATA PENGIRIM / NO. TELP RS
   // ==========================================================================
-  Future<String> importPhonesBytes(Uint8List bytes, {String? sheetName}) async {
-    final excel = Excel.decodeBytes(bytes);
-    if (excel.tables.isEmpty) {
-      throw Exception('File Excel tidak memiliki sheet.');
-    }
-    final targetSheet = sheetName ?? excel.tables.keys.first;
-    final table = excel.tables[targetSheet];
-    if (table == null || table.rows.length < 2) {
-      throw Exception('Sheet "$targetSheet" kosong.');
+  Future<String> importPhoneRows(List<List<String>> rows, String sheetName) async {
+    if (rows.length < 2) {
+      throw Exception('Sheet "$sheetName" kosong.');
     }
 
-    final headers = table.rows.first
-        .map((c) => cellToString(c).toLowerCase())
-        .toList();
+    final headers = rows.first.map((c) => c.toLowerCase().trim()).toList();
 
     int idxKode = headers.indexWhere((h) => h.contains('kode') || h.contains('reseller') || h == 'id');
     int idxPhone = headers.indexWhere((h) => h.contains('pengirim') || h.contains('telp') || h.contains('hp') || h.contains('nomor') || h.contains('tujuan'));
@@ -443,14 +568,14 @@ class BillingDbHelper {
 
     await db.transaction((txn) async {
       await txn.delete('reseller_phones');
-      for (int i = 1; i < table.rows.length; i++) {
-        final row = table.rows[i];
-        final kode = _rowStr(row, idxKode).toUpperCase();
-        final rawPhone = _rowStr(row, idxPhone);
+      for (int i = 1; i < rows.length; i++) {
+        final row = rows[i];
+        final kode = _cell(row, idxKode).toUpperCase();
+        final rawPhone = _cell(row, idxPhone);
         final phone = normalizePhone(rawPhone);
         if (kode.isEmpty || phone.length < 8) continue;
 
-        final label = idxLabel >= 0 ? _rowStr(row, idxLabel) : 'Pengirim';
+        final label = idxLabel >= 0 ? _cell(row, idxLabel) : 'Pengirim';
         await txn.insert(
           'reseller_phones',
           {
@@ -465,7 +590,7 @@ class BillingDbHelper {
     });
 
     if (count == 0) {
-      throw Exception('0 nomor telepon terbaca dari sheet "$targetSheet".');
+      throw Exception('0 nomor telepon terbaca dari "$sheetName".');
     }
 
     return 'Berhasil mengimpor $count nomor pengirim/telepon RS.';
