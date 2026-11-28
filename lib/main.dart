@@ -1,6 +1,5 @@
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:excel/excel.dart' as xls;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -112,7 +111,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     );
   }
 
-  Future<void> _pickAndImportExcel(int importType) async {
+  Future<void> _pickAndImportSpreadsheet(int importType) async {
     // importType: 1 = Master RS, 2 = Histori Deposit, 3 = Data Pengirim/Telp
     Navigator.pop(context); // tutup drawer
 
@@ -125,17 +124,18 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
 
       final picked = result.files.single;
       final fileName = picked.name;
-      if (!fileName.toLowerCase().endsWith('.xlsx')) {
+      final lowerName = fileName.toLowerCase();
+      const allowedExt = ['.xlsx', '.xls', '.csv', '.tsv', '.txt'];
+      if (!allowedExt.any((ext) => lowerName.endsWith(ext))) {
         _showResultDialog(
-          'Format File Tidak Sesuai',
-          'File yang dipilih adalah "$fileName". Harap pilih file Excel berakhiran .xlsx.',
+          'Format File Tidak Didukung',
+          'File yang dipilih adalah "$fileName". Harap pilih file .xlsx, .xls, atau .csv.',
           false,
         );
         return;
       }
 
       if (!mounted) return;
-      // Tampilkan popup loading agar progres terlihat jelas
       showDialog(
         context: context,
         barrierDismissible: false,
@@ -144,7 +144,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             children: [
               CircularProgressIndicator(),
               SizedBox(width: 16),
-              Expanded(child: Text('Membaca & memproses file Excel...')),
+              Expanded(child: Text('Membaca & memproses file...')),
             ],
           ),
         ),
@@ -158,22 +158,21 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         if (mounted) Navigator.pop(context);
         _showResultDialog(
           'Gagal Membaca File',
-          'Isi file Excel kosong atau tidak dapat diakses dari penyimpanan HP.',
+          'Isi file kosong atau tidak dapat diakses dari penyimpanan HP.',
           false,
         );
         return;
       }
 
-      final workbook = xls.Excel.decodeBytes(bytes);
-      final sheets = workbook.tables.keys.toList();
+      final parsedTables = BillingDbHelper.parseSpreadsheetBytes(bytes, fileName);
+      final sheets = parsedTables.keys.toList();
 
-      // Tutup popup loading sebelum memilih sheet (jika sheet > 1)
-      if (mounted) Navigator.pop(context);
+      if (mounted) Navigator.pop(context); // tutup loading baca
 
       if (sheets.isEmpty) {
         _showResultDialog(
-          'Sheet Tidak Ditemukan',
-          'File "$fileName" tidak memiliki sheet data yang valid.',
+          'Data Kosong',
+          'File "$fileName" tidak memiliki sheet atau tabel data yang terbaca.',
           false,
         );
         return;
@@ -223,16 +222,14 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         ),
       );
 
+      final rows = parsedTables[chosenSheet]!;
       String msg = '';
       if (importType == 1) {
-        msg = await BillingDbHelper.instance
-            .importMasterRsBytes(bytes, sheetName: chosenSheet);
+        msg = await BillingDbHelper.instance.importMasterRsRows(rows, chosenSheet);
       } else if (importType == 2) {
-        msg = await BillingDbHelper.instance
-            .importDepositBytes(bytes, sheetName: chosenSheet);
+        msg = await BillingDbHelper.instance.importDepositRows(rows, chosenSheet);
       } else {
-        msg = await BillingDbHelper.instance
-            .importPhonesBytes(bytes, sheetName: chosenSheet);
+        msg = await BillingDbHelper.instance.importPhoneRows(rows, chosenSheet);
       }
 
       if (mounted) Navigator.pop(context); // tutup loading simpan
@@ -244,7 +241,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
       }
       _showResultDialog(
         'Impor Gagal',
-        'Terjadi kesalahan saat memproses file Excel:\n$e',
+        'Terjadi kesalahan saat memproses file:\n$e',
         false,
       );
     }
@@ -497,7 +494,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                     ),
                   ),
                   Text(
-                    'Impor Data Excel OtoMax',
+                    'Impor Excel / CSV OtoMax',
                     style: TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                 ],
@@ -512,7 +509,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               child: Text(
-                'IMPOR FILE EXCEL (.XLSX)',
+                'IMPOR DATA (.XLSX / .XLS / .CSV)',
                 style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.bold,
@@ -523,19 +520,19 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
               leading: const Icon(Icons.people_alt, color: Colors.indigo),
               title: const Text('1. Impor Data Master RS'),
               subtitle: Text('Tersimpan: ${_stats.masterCount} akun'),
-              onTap: () => _pickAndImportExcel(1),
+              onTap: () => _pickAndImportSpreadsheet(1),
             ),
             ListTile(
               leading: const Icon(Icons.history_edu, color: Colors.teal),
               title: const Text('2. Impor Histori Deposit'),
               subtitle: Text('Tersimpan: ${_stats.depositCount} mutasi'),
-              onTap: () => _pickAndImportExcel(2),
+              onTap: () => _pickAndImportSpreadsheet(2),
             ),
             ListTile(
               leading: const Icon(Icons.contact_phone, color: Colors.deepOrange),
               title: const Text('3. Impor Pengirim / No. Telp'),
               subtitle: Text('Tersimpan: ${_stats.phoneCount} nomor'),
-              onTap: () => _pickAndImportExcel(3),
+              onTap: () => _pickAndImportSpreadsheet(3),
             ),
           ],
         ),
@@ -621,7 +618,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                         child: Padding(
                           padding: EdgeInsets.all(24),
                           child: Text(
-                            'Belum ada data RS yang tampil.\nBuka menu garis tiga (☰) di kiri atas untuk mengimpor file Excel (.xlsx).',
+                            'Belum ada data RS yang tampil.\nBuka menu garis tiga (☰) di kiri atas untuk mengimpor file .xlsx, .xls, atau .csv.',
                             textAlign: TextAlign.center,
                           ),
                         ),
