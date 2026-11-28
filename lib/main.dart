@@ -3,7 +3,6 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'services/rekap_exporter.dart';
 import 'services/rs_billing_engine.dart';
 
 void main() {
@@ -171,7 +170,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     });
   }
 
-  Future<void> _toggleRekapForRs(ResellerSummary rs, {VoidCallback? onUpdated}) async {
+  Future<void> _toggleRekapForRs(ResellerSummary rs,
+      {VoidCallback? onUpdated}) async {
     final targetState = !rs.isInRekap;
     await BillingDbHelper.instance.setRekapStatus(rs.kode, targetState);
     await _loadData();
@@ -594,8 +594,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                         IconButton(
                           icon: const Icon(Icons.chevron_left),
                           onPressed: currentPageIdx > 0
-                              ? () =>
-                                  setPreviewState(() => currentPageIdx--)
+                              ? () => setPreviewState(() => currentPageIdx--)
                               : null,
                         ),
                         Text(
@@ -759,7 +758,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             ],
                           ),
                           FilledButton.icon(
-                            icon: const Icon(Icons.playlist_add_check, size: 20),
+                            icon:
+                                const Icon(Icons.playlist_add_check, size: 20),
                             label: const Text('Pilih RS'),
                             onPressed: () => _showPickRekapItemsDialog(
                               onUpdated: () => setSheetState(() {}),
@@ -826,7 +826,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                    fontWeight: FontWeight.bold, fontSize: 13.5),
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13.5),
                               ),
                               subtitle: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -889,8 +890,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                           label: const Text('Ekspor JPG'),
                           onPressed: rekapList.isEmpty
                               ? null
-                              : () =>
-                                  _exportRekapNow(rekapList, asPdf: false),
+                              : () => _exportRekapNow(rekapList, asPdf: false),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -1883,8 +1883,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             )
                           : OutlinedButton.icon(
                               icon: const Icon(Icons.playlist_add, size: 20),
-                              label:
-                                  const Text('Tambah ke Rekap Follow-Up'),
+                              label: const Text('Tambah ke Rekap Follow-Up'),
                               onPressed: () => _toggleRekapForRs(
                                 currentRs,
                                 onUpdated: () => setSheetState(() {}),
