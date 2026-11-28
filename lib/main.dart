@@ -47,21 +47,17 @@ class BillingHomeScreen extends StatefulWidget {
 }
 
 class _BillingHomeScreenState extends State<BillingHomeScreen> {
-  // Controller pencarian untuk masing-masing tab
   final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _depoSearchCtrl = TextEditingController();
   final TextEditingController _phoneSearchCtrl = TextEditingController();
 
-  // Data Tab 1: Cek Tagihan
   List<ResellerSummary> _allData = [];
   List<ResellerSummary> _filteredData = [];
 
-  // Data Tab 2: Histori Deposit
   List<DepositRecord> _allDeposits = [];
   List<DepositRecord> _filteredDeposits = [];
   int _depoFilterMode = 0; // 0 = Semua, 1 = Valid, 2 = Ditarik/Batal
 
-  // Data Tab 3: No. Pengirim
   List<PhoneRecord> _allPhones = [];
   List<PhoneRecord> _filteredPhones = [];
 
@@ -70,6 +66,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   bool _onlyOverdue7Days = false;
   bool _onlyHasDebt = false;
   bool _onlyHasNote = false;
+  bool _onlySuspended = false;
   bool _isLoading = true;
 
   @override
@@ -114,6 +111,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         if (_onlyOverdue7Days && !item.isOverdue7Days) return false;
         if (_onlyHasDebt && item.tagihan <= 0) return false;
         if (_onlyHasNote && item.latestNote == null) return false;
+        if (_onlySuspended && !item.isSuspend) return false;
         if (q.isEmpty) return true;
         final noteMatch = item.latestNote != null &&
             (item.latestNote!.catatan.toLowerCase().contains(q) ||
@@ -122,6 +120,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         return item.kode.toLowerCase().contains(q) ||
             item.nama.toLowerCase().contains(q) ||
             item.kodeUpline.toLowerCase().contains(q) ||
+            item.namaPemilik.toLowerCase().contains(q) ||
             item.phones.any((p) => p.contains(q)) ||
             noteMatch;
       }).toList();
@@ -168,7 +167,8 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         .toList();
     return ResellerSummary(
       kode: upper,
-      status: 'AKTIF',
+      isAktif: true,
+      isSuspend: false,
       kodeUpline: '-',
       nama: namaRs.isEmpty ? upper : namaRs,
       limitSaldo: 0,
@@ -211,7 +211,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: const Text(
-                    'Versi 1.2.0 • OtoMax Collection Tool',
+                    'Versi 1.3.1 • OtoMax Collection Tool',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -256,7 +256,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
               const SizedBox(height: 4),
               const Text(
                 '• Membaca file ekspor OtoMax (.xlsx, .xls, .csv) secara offline.\n'
-                '• 3 Tab terpadu: Cek Tagihan, Histori Deposit, dan No. Pengirim.\n'
+                '• Memisahkan status Akun (AKTIF/NONAKTIF) dan status SUSPEND (blokir transaksi).\n'
                 '• Menyaring mutasi penarikan (tarik/ditarik/batal) untuk deteksi jatuh tempo ≥ 7 hari.\n'
                 '• Panggilan & Chat langsung via WhatsApp disertai catatan follow-up & janji bayar permanen.',
                 style: TextStyle(fontSize: 12.5, height: 1.4),
@@ -367,6 +367,32 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
         return;
       }
 
+      // Mode 0: Impor Semua Sheet Sekaligus
+      if (importType == 0) {
+        if (!mounted) return;
+        showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => const AlertDialog(
+            content: Row(
+              children: [
+                CircularProgressIndicator(),
+                SizedBox(width: 16),
+                Expanded(
+                    child: Text('Mengimpor seluruh tab Excel ke database...')),
+              ],
+            ),
+          ),
+        );
+
+        final msg =
+            await BillingDbHelper.instance.importAllFromWorkbook(parsedTables);
+        if (mounted) Navigator.pop(context);
+        await _loadData();
+        _showResultDialog('Impor Semua Berhasil', msg, true);
+        return;
+      }
+
       String? chosenSheet = sheets.first;
       if (sheets.length > 1 && mounted) {
         chosenSheet = await showDialog<String>(
@@ -449,13 +475,49 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     }
   }
 
-  Color _statusColor(String status) {
-    final s = status.toUpperCase();
-    if (s.contains('SUSPEND') || s.contains('BLOKIR')) return Colors.red;
-    if (s.contains('NON') || s.contains('TIDAK') || s.contains('PASIF')) {
-      return Colors.grey.shade700;
-    }
-    return Colors.green.shade700;
+  Widget _buildStatusBadges(ResellerSummary rs, {bool isLarge = false}) {
+    final fontSize = isLarge ? 12.0 : 10.5;
+    final padH = isLarge ? 10.0 : 7.0;
+    final padV = isLarge ? 4.0 : 2.0;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          padding: EdgeInsets.symmetric(horizontal: padH, vertical: padV),
+          decoration: BoxDecoration(
+            color: rs.isAktif ? Colors.green.shade700 : Colors.grey.shade600,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            rs.statusAkunLabel,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: fontSize,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+        if (rs.isSuspend) ...[
+          const SizedBox(width: 4),
+          Container(
+            padding: EdgeInsets.symmetric(horizontal: padH, vertical: padV),
+            decoration: BoxDecoration(
+              color: Colors.red.shade700,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              'SUSPEND',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: fontSize,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   String _toWaPhone(String phone) {
@@ -466,7 +528,6 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     return waNum;
   }
 
-  /// Panggilan diarahkan langsung ke WhatsApp Call
   Future<void> _callWhatsApp(
     String phone,
     ResellerSummary rs, {
@@ -521,7 +582,6 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
     );
   }
 
-  /// Chat diarahkan langsung ke WhatsApp dengan teks tagihan
   Future<void> _chatWhatsApp(
     String phone,
     ResellerSummary rs, {
@@ -724,6 +784,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 padding: const EdgeInsets.all(16),
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Expanded(
                         child: Column(
@@ -734,21 +795,52 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                               style: const TextStyle(
                                   fontSize: 18, fontWeight: FontWeight.bold),
                             ),
+                            const SizedBox(height: 2),
                             Text(
-                                'Upline: ${rs.kodeUpline} | Grup: ${rs.keterangan}'),
+                                'Upline: ${rs.kodeUpline} | Pemilik: ${rs.namaPemilik}'),
+                            if (rs.keterangan.isNotEmpty &&
+                                rs.keterangan != '-')
+                              Text(
+                                'Jadwal/Ket: ${rs.keterangan} | Aktif Terakhir: ${rs.tglAktivitas}',
+                                style: const TextStyle(
+                                    fontSize: 12, color: Colors.black54),
+                              ),
                           ],
                         ),
                       ),
-                      Chip(
-                        label: Text(
-                          rs.status,
-                          style: const TextStyle(
-                              color: Colors.white, fontWeight: FontWeight.bold),
-                        ),
-                        backgroundColor: _statusColor(rs.status),
-                      ),
+                      const SizedBox(width: 8),
+                      _buildStatusBadges(rs, isLarge: true),
                     ],
                   ),
+                  if (rs.isSuspend) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade100,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.red.shade300),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.block,
+                              color: Colors.red.shade800, size: 20),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Status Suspend: TERCEKLIS (Akun tidak dapat dipakai transaksi di OtoMax).',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.red.shade900,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const Divider(height: 24),
                   Card(
                     color: rs.tagihan > 0
@@ -963,7 +1055,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             ),
                           ),
                           subtitle: Text(
-                            '${d.keterangan.isEmpty ? "-" : d.keterangan} ${d.isValid ? "" : "[DIABAIKAN / DITARIK]"}',
+                            'Saldo Akhir: ${formatRupiah(d.saldoAkhir)} | ${d.keterangan.isEmpty ? "-" : d.keterangan} ${d.isValid ? "" : "[DIABAIKAN]"}',
                           ),
                         )),
                 ],
@@ -981,6 +1073,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
   Widget _buildCekTagihanTab() {
     final overdueCount = _allData.where((e) => e.isOverdue7Days).length;
     final notedCount = _allData.where((e) => e.latestNote != null).length;
+    final suspendCount = _allData.where((e) => e.isSuspend).length;
 
     return Column(
       children: [
@@ -991,7 +1084,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             onChanged: (_) => _applyFilter(),
             decoration: InputDecoration(
               hintText:
-                  'Cari Kode RS, Nama, Upline, HP, atau Catatan Janji...',
+                  'Cari Kode RS, Nama, Upline, Pemilik, HP, atau Catatan...',
               prefixIcon: const Icon(Icons.search),
               border: const OutlineInputBorder(),
               isDense: true,
@@ -1014,12 +1107,15 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             children: [
               FilterChip(
                 label: Text('Semua RS (${_allData.length})'),
-                selected:
-                    !_onlyOverdue7Days && !_onlyHasDebt && !_onlyHasNote,
+                selected: !_onlyOverdue7Days &&
+                    !_onlyHasDebt &&
+                    !_onlyHasNote &&
+                    !_onlySuspended,
                 onSelected: (_) {
                   _onlyOverdue7Days = false;
                   _onlyHasDebt = false;
                   _onlyHasNote = false;
+                  _onlySuspended = false;
                   _applyFilter();
                 },
               ),
@@ -1030,6 +1126,16 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 selectedColor: Colors.red.shade100,
                 onSelected: (v) {
                   _onlyOverdue7Days = v;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Suspend ($suspendCount)'),
+                selected: _onlySuspended,
+                selectedColor: Colors.red.shade100,
+                onSelected: (v) {
+                  _onlySuspended = v;
                   _applyFilter();
                 },
               ),
@@ -1060,12 +1166,24 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
           child: _isLoading
               ? const Center(child: CircularProgressIndicator())
               : _filteredData.isEmpty
-                  ? const Center(
+                  ? Center(
                       child: Padding(
-                        padding: EdgeInsets.all(24),
-                        child: Text(
-                          'Belum ada data RS yang tampil.\nBuka menu garis tiga (☰) di kiri atas untuk mengimpor Master RS.',
-                          textAlign: TextAlign.center,
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'Belum ada data RS yang tampil.\nBuka menu (☰) atau tekan tombol di bawah untuk mengimpor file Excel.',
+                              textAlign: TextAlign.center,
+                            ),
+                            const SizedBox(height: 12),
+                            FilledButton.icon(
+                              icon: const Icon(Icons.upload_file),
+                              label: const Text('Impor Excel Sekarang'),
+                              onPressed: () => _pickAndImportSpreadsheet(0,
+                                  fromDrawer: false),
+                            ),
+                          ],
                         ),
                       ),
                     )
@@ -1091,26 +1209,17 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: _statusColor(rs.status),
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Text(
-                                  rs.status,
-                                  style: const TextStyle(
-                                      color: Colors.white, fontSize: 11),
-                                ),
-                              ),
+                              const SizedBox(width: 4),
+                              _buildStatusBadges(rs),
                             ],
                           ),
                           subtitle: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Upline: ${rs.kodeUpline} | Limit: ${formatRupiah(rs.limitSaldo)}',
+                                'Upline: ${rs.kodeUpline} | Pemilik: ${rs.namaPemilik} | Limit: ${formatRupiah(rs.limitSaldo)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 12),
                               ),
                               Row(
@@ -1322,12 +1431,14 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                d.tanggalRaw,
+                                '${d.tanggalRaw}  •  Saldo Akhir: ${formatRupiah(d.saldoAkhir)}',
                                 style: const TextStyle(
                                     fontSize: 12, fontWeight: FontWeight.w500),
                               ),
                               Text(
-                                '${d.keterangan.isEmpty ? "-" : d.keterangan} ${d.isValid ? "" : "[DIABAIKAN / DITARIK]"}',
+                                '${d.keterangan.isEmpty ? "-" : d.keterangan} ${d.isValid ? "" : "[DIABAIKAN]"}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: d.isValid
@@ -1357,7 +1468,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
             controller: _phoneSearchCtrl,
             onChanged: (_) => _applyPhoneFilter(),
             decoration: InputDecoration(
-              hintText: 'Cari Kode RS, Nama RS, Nomor HP, atau Tipe...',
+              hintText: 'Cari Kode RS, Nama RS, Nomor HP, atau WA/SMS...',
               prefixIcon: const Icon(Icons.search),
               border: const OutlineInputBorder(),
               isDense: true,
@@ -1427,16 +1538,26 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                         return ListTile(
                           onTap: () => _openRsDetail(rs),
                           leading: CircleAvatar(
-                            backgroundColor: Colors.teal.shade50,
-                            child: const Icon(Icons.phone_android,
-                                color: Colors.teal),
+                            backgroundColor: p.label == 'WA'
+                                ? Colors.green.shade50
+                                : Colors.teal.shade50,
+                            child: Text(
+                              p.label,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: p.label == 'WA'
+                                    ? Colors.green.shade800
+                                    : Colors.teal.shade800,
+                              ),
+                            ),
                           ),
                           title: Text(
                             p.phoneNumber,
                             style: const TextStyle(fontWeight: FontWeight.bold),
                           ),
                           subtitle: Text(
-                            '${p.kodeRs}${p.namaRs.isNotEmpty ? " • ${p.namaRs}" : ""} (${p.label})',
+                            '${p.kodeRs}${p.namaRs.isNotEmpty ? " • ${p.namaRs}" : ""}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 12),
@@ -1545,6 +1666,13 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 ),
               ),
               ListTile(
+                leading: const Icon(Icons.auto_awesome, color: Colors.purple),
+                title: const Text('Impor Semua Sekaligus (3 Tab)'),
+                subtitle: const Text('1 file Excel isi Master, Mutasi & Pengirim'),
+                onTap: () => _pickAndImportSpreadsheet(0),
+              ),
+              const Divider(height: 8),
+              ListTile(
                 leading: const Icon(Icons.people_alt, color: Colors.indigo),
                 title: const Text('1. Impor Data Master RS'),
                 subtitle: Text('Tersimpan: ${_stats.masterCount} akun'),
@@ -1568,7 +1696,7 @@ class _BillingHomeScreenState extends State<BillingHomeScreen> {
                 leading:
                     const Icon(Icons.info_outline, color: Colors.blueGrey),
                 title: const Text('Tentang Aplikasi & Pembuat'),
-                subtitle: const Text('v1.2.0 • Tuwuh Widadi'),
+                subtitle: const Text('v1.3.1 • Tuwuh Widadi'),
                 onTap: () => _showAboutAppDialog(fromDrawer: true),
               ),
             ],
