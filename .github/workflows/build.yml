@@ -57,11 +57,14 @@ jobs:
           cat << 'EOF' >> android/build.gradle.kts
 
           subprojects {
-              afterEvaluate {
-                  if (extensions.findByName("android") != null) {
-                      extensions.configure<com.android.build.gradle.BaseExtension>("android") {
-                          compileSdkVersion(36)
-                      }
+              plugins.withId("com.android.library") {
+                  extensions.configure<com.android.build.gradle.LibraryExtension>("android") {
+                      compileSdk = 36
+                  }
+              }
+              plugins.withId("com.android.application") {
+                  extensions.configure<com.android.build.gradle.AppExtension>("android") {
+                      compileSdkVersion(36)
                   }
               }
           }
@@ -76,5 +79,5 @@ jobs:
       - name: Upload File APK
         uses: actions/upload-artifact@v4
         with:
-          name: Cek-Tagihan-RS-APK 1.0
-          path: build/app/outputs/flutter-apk/app-ctrs1.apk
+          name: Cek-Tagihan-RS-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
