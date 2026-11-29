@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
@@ -10,7 +11,7 @@ import 'models/billing_models.dart';
 import 'services/billing_database.dart';
 import 'services/spreadsheet_parser.dart';
 
-const String kAppVersion = '1.4.3';
+const String kAppVersion = '1.4.4';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -50,6 +51,7 @@ class MainBillingScreen extends StatefulWidget {
 
 class _MainBillingScreenState extends State<MainBillingScreen> {
   int _tabIndex = 0;
+  int _loadingOpId = 0;
   bool _isLoadingData = true;
   String _oneDriveUrl = kDefaultOneDriveUrl;
 
@@ -157,7 +159,6 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
       if (_btFilter == 'SUSPEND' && !item.isSuspend) return false;
 
       if (q.isEmpty) return true;
-      // Pencarian hanya mencocokkan ID/Kode RS, Nama Toko, Penjab, Keterangan, atau No HP (bukan Upline)
       return item.kode.toLowerCase().contains(q) ||
           item.nama.toLowerCase().contains(q) ||
           item.namaPemilik.toLowerCase().contains(q) ||
@@ -179,7 +180,6 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
       if (_rsFilter == 'REKAP' && !rs.isInRekap) return false;
 
       if (q.isEmpty) return true;
-      // Pencarian hanya mencocokkan ID/Kode RS, Nama Toko, Penjab, Keterangan, atau No HP (bukan Upline/downline)
       return rs.kode.toLowerCase().contains(q) ||
           rs.nama.toLowerCase().contains(q) ||
           rs.namaPemilik.toLowerCase().contains(q) ||
@@ -212,14 +212,20 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
   }
 
   // ==========================================================================
-  // DIALOG LOADING & PESAN HASIL
+  // DIALOG LOADING (BISA DIBATALKAN DENGAN BACK ATAU TOMBOL BATAL)
   // ==========================================================================
-  void _showLoadingDialog(String message) {
+  int _showCancellableLoadingDialog(String message) {
+    final opId = ++_loadingOpId;
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
+      builder: (ctx) => PopScope(
+        canPop: true,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) {
+            _loadingOpId++;
+          }
+        },
         child: AlertDialog(
           content: Row(
             children: [
@@ -237,9 +243,26 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
               ),
             ],
           ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                _loadingOpId++;
+                if (ctx.mounted) Navigator.of(ctx).pop();
+              },
+              child: const Text('Batal'),
+            ),
+          ],
         ),
       ),
     );
+    return opId;
+  }
+
+  void _closeLoadingDialogIfActive(int opId) {
+    if (_loadingOpId == opId && mounted) {
+      _loadingOpId++;
+      Navigator.of(context, rootNavigator: true).maybePop();
+    }
   }
 
   Future<void> _showResultDialog({
@@ -292,17 +315,26 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
       return;
     }
 
-    _showLoadingDialog(
-        'Mengunduh file dari OneDrive &\nmembaca tabel BELUM TUNTAS...');
+    final opId = _showCancellableLoadingDialog(
+      'Mengunduh file dari OneDrive &\nmembaca tabel BELUM TUNTAS...',
+    );
+
     try {
       final bytes = await SpreadsheetParser.downloadExcelFromOneDrive(url);
-      final parsedTables =
-          SpreadsheetParser.parseSpreadsheetBytes(bytes, 'OneDrive.xlsx');
+      if (_loadingOpId != opId) return;
+
+      final parsedTables = await Isolate.run(
+        () => SpreadsheetParser.parseSpreadsheetBytes(bytes, 'OneDrive.xlsx'),
+      );
+      if (_loadingOpId != opId) return;
+
       final summary = await BillingDbHelper.instance.importBelumTuntasFromSheets(
         parsedTables,
         sourceLabel: 'OneDrive',
       );
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      if (_loadingOpId != opId) return;
+
+      _closeLoadingDialogIfActive(opId);
       await _loadAllFromDb();
       await _showResultDialog(
         success: true,
@@ -310,11 +342,12 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
         message: summary,
       );
     } catch (e) {
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      if (_loadingOpId != opId) return;
+      _closeLoadingDialogIfActive(opId);
       await _showResultDialog(
         success: false,
         title: 'Sync OneDrive Gagal',
-        message: e.toString(),
+        message: e.toString().replaceFirst('Exception: ', ''),
       );
     }
   }
@@ -397,15 +430,24 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
       }
 
       final fileName = file.name;
-      _showLoadingDialog('Membaca All RS, Mutasi Deposit &\nPengirim...');
+      final fileBytes = bytes;
+      final opId = _showCancellableLoadingDialog(
+        'Membaca All RS, Mutasi Deposit &\nPengirim...',
+      );
+
       try {
-        final parsedTables =
-            SpreadsheetParser.parseSpreadsheetBytes(bytes, fileName);
+        final parsedTables = await Isolate.run(
+          () => SpreadsheetParser.parseSpreadsheetBytes(fileBytes, fileName),
+        );
+        if (_loadingOpId != opId) return;
+
         final summary = await BillingDbHelper.instance.importAllDataSekaligus(
           parsedTables,
           sourceLabel: fileName,
         );
-        if (mounted) Navigator.of(context, rootNavigator: true).pop();
+        if (_loadingOpId != opId) return;
+
+        _closeLoadingDialogIfActive(opId);
         await _loadAllFromDb();
         await _showResultDialog(
           success: true,
@@ -413,18 +455,19 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
           message: summary,
         );
       } catch (e) {
-        if (mounted) Navigator.of(context, rootNavigator: true).pop();
+        if (_loadingOpId != opId) return;
+        _closeLoadingDialogIfActive(opId);
         await _showResultDialog(
           success: false,
           title: 'Impor Data Gagal',
-          message: e.toString(),
+          message: e.toString().replaceFirst('Exception: ', ''),
         );
       }
     } catch (e) {
       await _showResultDialog(
         success: false,
         title: 'Gagal Memilih File',
-        message: e.toString(),
+        message: e.toString().replaceFirst('Exception: ', ''),
       );
     }
   }
@@ -725,7 +768,6 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
   }) async {
     final notes = await BillingDbHelper.instance.getNotesForRs(kode);
     final rawDeposits = await BillingDbHelper.instance.getDepositsForRs(kode);
-    // Hanya tampilkan maksimal 20 mutasi deposit masuk terakhir
     final incomingDeposits = rawDeposits
         .where((d) => !d.isPenarikan && d.jumlah > 0)
         .take(20)
@@ -800,9 +842,8 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
                   if (ctx.mounted) Navigator.pop(ctx);
                   await _loadAllFromDb();
                 },
-                icon: Icon(isInRekap
-                    ? Icons.check_circle
-                    : Icons.playlist_add),
+                icon: Icon(
+                    isInRekap ? Icons.check_circle : Icons.playlist_add),
                 label: Text(isInRekap
                     ? 'Sudah Masuk Rekap Follow-Up (Ketuk untuk Hapus)'
                     : 'Tambah ke Rekap Follow-Up'),
@@ -1028,7 +1069,19 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                'v1.4.3 (Terbaru)',
+                'v1.4.4 (Terbaru)',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              SizedBox(height: 4),
+              Text(
+                '• Perbaikan unduhan OneDrive dengan timeout otomatis & deteksi halaman web/login\n'
+                '• Penambahan tombol Batal pada dialog loading agar tidak perlu Force Close\n'
+                '• Proses baca Excel dipindahkan ke background Isolate agar layar tidak macet',
+                style: TextStyle(fontSize: 13, height: 1.4),
+              ),
+              SizedBox(height: 14),
+              Text(
+                'v1.4.3',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
               ),
               SizedBox(height: 4),
@@ -1046,29 +1099,17 @@ class _MainBillingScreenState extends State<MainBillingScreen> {
               SizedBox(height: 4),
               Text(
                 '• Perbaikan parser XML .xlsx & pembacaan sheet Pengirim hingga 150.000 baris\n'
-                '• Dukungan unduhan link berbagi OneDrive format baru\n'
                 '• Pengosongan default URL OneDrive',
                 style: TextStyle(fontSize: 13, height: 1.4),
               ),
               SizedBox(height: 14),
               Text(
-                'v1.4.1',
+                'v1.4.0 - v1.4.1',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
               ),
               SizedBox(height: 4),
               Text(
-                '• Perbaikan ekspor laporan Rekap Follow-Up & backup .XLSX\n'
-                '• Optimalisasi pratinjau daftar rekap',
-                style: TextStyle(fontSize: 13, height: 1.4),
-              ),
-              SizedBox(height: 14),
-              Text(
-                'v1.4.0',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-              ),
-              SizedBox(height: 4),
-              Text(
-                '• Penambahan menu Rekap Follow-Up untuk memilih daftar RS secara manual\n'
+                '• Menu Rekap Follow-Up, ekspor gambar & backup .XLSX\n'
                 '• Pemisahan modul database, parser, dan model data',
                 style: TextStyle(fontSize: 13, height: 1.4),
               ),
