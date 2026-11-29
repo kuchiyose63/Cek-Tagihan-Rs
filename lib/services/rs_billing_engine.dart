@@ -8,6 +8,9 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
+const String kDefaultOneDriveUrl =
+    'https://1drv.ms/x/c/1dad02d2a57f3e53/IQB7c0jDcuZcRrDN-KQv-fG_AVaq4_ye-K0N5imLnxwBXv0?e=PrrPJY';
+
 class FollowUpNote {
   final int? id;
   final String kodeRs;
@@ -26,100 +29,71 @@ class FollowUpNote {
   });
 }
 
-class ResellerSummary {
+class BelumTuntasItem {
   final String kode;
-  final bool isAktif;
-  final bool isSuspend;
-  final String kodeUpline;
   final String nama;
-  final int limitSaldo;
-  final int saldo;
+  final String kodeUpline;
   final String namaPemilik;
+  final String jadwal;
   final String keterangan;
   final String tglAktivitas;
-  final String? lastValidDepositDate;
-  final int? daysSinceLastDeposit;
+  final int limitSaldo;
+  final int saldo;
+  final int tagihan;
+  final bool isAktif;
+  final bool isSuspend;
   final List<String> phones;
+  final List<String> rawHeaders;
+  final List<String> rawValues;
   final FollowUpNote? latestNote;
   final bool isInRekap;
 
-  ResellerSummary({
+  BelumTuntasItem({
     required this.kode,
-    required this.isAktif,
-    required this.isSuspend,
-    required this.kodeUpline,
     required this.nama,
-    required this.limitSaldo,
-    required this.saldo,
+    required this.kodeUpline,
     required this.namaPemilik,
+    required this.jadwal,
     required this.keterangan,
     required this.tglAktivitas,
-    this.lastValidDepositDate,
-    this.daysSinceLastDeposit,
+    required this.limitSaldo,
+    required this.saldo,
+    required this.tagihan,
+    required this.isAktif,
+    required this.isSuspend,
     this.phones = const [],
+    this.rawHeaders = const [],
+    this.rawValues = const [],
     this.latestNote,
     this.isInRekap = false,
   });
 
   String get statusAkunLabel => isAktif ? 'AKTIF' : 'NONAKTIF';
 
-  /// Tagihan adalah saldo minus yang terpakai saat ini
-  int get tagihan => saldo < 0 ? saldo.abs() : 0;
-
-  /// Jatuh tempo jika memiliki tagihan (>0) dan deposit valid terakhir >= 7 hari
-  bool get isOverdue7Days =>
-      tagihan > 0 && (daysSinceLastDeposit != null && daysSinceLastDeposit! >= 7);
+  Map<String, String> get allColumnsMap {
+    final map = <String, String>{};
+    for (int i = 0; i < rawHeaders.length; i++) {
+      final key = rawHeaders[i].trim().isEmpty
+          ? 'Kolom ${i + 1}'
+          : rawHeaders[i].trim();
+      final val = i < rawValues.length ? rawValues[i].trim() : '';
+      map[key] = val;
+    }
+    return map;
+  }
 }
 
-class DepositRecord {
-  final int? id;
-  final String kodeRs;
-  final String namaRs;
-  final String tanggalRaw;
-  final String tanggalIso;
-  final int nominal;
-  final int saldoAkhir;
-  final String keterangan;
-  final bool isValid;
+class ParsedBelumTuntasTable {
+  final String sourceSheet;
+  final List<String> headers;
+  final List<List<String>> rows;
+  final Map<String, List<String>> extraPhoneMap;
 
-  DepositRecord({
-    this.id,
-    required this.kodeRs,
-    this.namaRs = '',
-    required this.tanggalRaw,
-    required this.tanggalIso,
-    required this.nominal,
-    this.saldoAkhir = 0,
-    required this.keterangan,
-    required this.isValid,
-  });
-}
-
-class PhoneRecord {
-  final int? id;
-  final String kodeRs;
-  final String namaRs;
-  final String phoneNumber;
-  final String label;
-
-  PhoneRecord({
-    this.id,
-    required this.kodeRs,
-    this.namaRs = '',
-    required this.phoneNumber,
-    required this.label,
-  });
-}
-
-class DatabaseStats {
-  final int masterCount;
-  final int depositCount;
-  final int phoneCount;
-
-  DatabaseStats({
-    required this.masterCount,
-    required this.depositCount,
-    required this.phoneCount,
+  ParsedBelumTuntasTable({
+    required this.sourceSheet,
+    required this.headers,
+    required this.rows,
+    this.extraPhoneMap = const {},
   });
 }
 
@@ -132,96 +106,36 @@ class BillingDbHelper {
   Future<Database> get database async {
     if (_database != null) return _database!;
     final dbPath = await getDatabasesPath();
-    final path = join(dbPath, 'otomax_billing_v3.db');
+    final path = join(dbPath, 'belum_tuntas_v1.db');
     _database = await openDatabase(
       path,
-      version: 5,
+      version: 1,
       onCreate: _createDB,
-      onUpgrade: _onUpgradeDB,
     );
     return _database!;
   }
 
   Future<void> _createDB(Database db, int version) async {
     await db.execute('''
-      CREATE TABLE IF NOT EXISTS resellers (
-        kode TEXT PRIMARY KEY,
-        status TEXT NOT NULL DEFAULT 'AKTIF',
+      CREATE TABLE IF NOT EXISTS belum_tuntas_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kode TEXT NOT NULL,
+        nama TEXT NOT NULL,
+        kode_upline TEXT NOT NULL,
+        nama_pemilik TEXT NOT NULL,
+        jadwal TEXT NOT NULL,
+        keterangan TEXT NOT NULL,
+        tgl_aktivitas TEXT NOT NULL,
+        limit_saldo INTEGER NOT NULL DEFAULT 0,
+        saldo INTEGER NOT NULL DEFAULT 0,
+        tagihan INTEGER NOT NULL DEFAULT 0,
         is_aktif INTEGER NOT NULL DEFAULT 1,
         is_suspend INTEGER NOT NULL DEFAULT 0,
-        kode_upline TEXT NOT NULL,
-        nama TEXT NOT NULL,
-        limit_saldo INTEGER NOT NULL,
-        saldo INTEGER NOT NULL,
-        nama_pemilik TEXT NOT NULL,
-        keterangan TEXT NOT NULL,
-        tgl_aktivitas TEXT NOT NULL
+        phones_json TEXT NOT NULL DEFAULT '[]',
+        raw_values_json TEXT NOT NULL DEFAULT '[]'
       )
     ''');
 
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS deposit_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        kode_rs TEXT NOT NULL,
-        nama_rs TEXT NOT NULL DEFAULT '',
-        tanggal_raw TEXT NOT NULL,
-        tanggal_iso TEXT NOT NULL,
-        nominal INTEGER NOT NULL,
-        saldo_akhir INTEGER NOT NULL DEFAULT 0,
-        keterangan TEXT NOT NULL,
-        is_valid INTEGER NOT NULL
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS reseller_phones (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        kode_rs TEXT NOT NULL,
-        nama_rs TEXT NOT NULL DEFAULT '',
-        phone_number TEXT NOT NULL,
-        label TEXT NOT NULL,
-        UNIQUE(kode_rs, phone_number)
-      )
-    ''');
-
-    await _createNotesTable(db);
-    await _createRekapTable(db);
-  }
-
-  Future<void> _onUpgradeDB(Database db, int oldVersion, int newVersion) async {
-    if (oldVersion < 2) {
-      await _createNotesTable(db);
-    }
-    if (oldVersion < 3) {
-      try {
-        await db.execute(
-            "ALTER TABLE deposit_history ADD COLUMN nama_rs TEXT NOT NULL DEFAULT ''");
-      } catch (_) {}
-      try {
-        await db.execute(
-            "ALTER TABLE deposit_history ADD COLUMN saldo_akhir INTEGER NOT NULL DEFAULT 0");
-      } catch (_) {}
-      try {
-        await db.execute(
-            "ALTER TABLE reseller_phones ADD COLUMN nama_rs TEXT NOT NULL DEFAULT ''");
-      } catch (_) {}
-    }
-    if (oldVersion < 4) {
-      try {
-        await db.execute(
-            "ALTER TABLE resellers ADD COLUMN is_aktif INTEGER NOT NULL DEFAULT 1");
-      } catch (_) {}
-      try {
-        await db.execute(
-            "ALTER TABLE resellers ADD COLUMN is_suspend INTEGER NOT NULL DEFAULT 0");
-      } catch (_) {}
-    }
-    if (oldVersion < 5) {
-      await _createRekapTable(db);
-    }
-  }
-
-  Future<void> _createNotesTable(Database db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS reseller_notes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -232,19 +146,241 @@ class BillingDbHelper {
         created_at TEXT NOT NULL
       )
     ''');
-  }
 
-  Future<void> _createRekapTable(Database db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS rekap_items (
         kode_rs TEXT PRIMARY KEY,
         added_at TEXT NOT NULL
       )
     ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
   }
 
   // ==========================================================================
-  // UNIVERSAL PARSER SPREADSHEET (.XLSX DIRECT XML, .XLS HTML/TEKS, .CSV)
+  // PENGATURAN LINK ONEDRIVE & METADATA KOLOM
+  // ==========================================================================
+  Future<String> getSetting(String key, {String defaultValue = ''}) async {
+    final db = await instance.database;
+    final rows = await db.query(
+      'app_settings',
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return defaultValue;
+    return rows.first['value'].toString();
+  }
+
+  Future<void> setSetting(String key, String value) async {
+    final db = await instance.database;
+    await db.insert(
+      'app_settings',
+      {'key': key, 'value': value},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<String> getOneDriveUrl() async {
+    final saved = await getSetting('onedrive_url');
+    return saved.trim().isEmpty ? kDefaultOneDriveUrl : saved.trim();
+  }
+
+  Future<void> saveOneDriveUrl(String url) async {
+    await setSetting('onedrive_url', url.trim());
+  }
+
+  Future<List<String>> getSavedHeaders() async {
+    final raw = await getSetting('belum_tuntas_headers');
+    if (raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      return decoded.map((e) => e.toString()).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  // ==========================================================================
+  // DOWNLOAD OTOMATIS FILE EXCEL (.XLSX) DARI LINK PUBLIK ONEDRIVE
+  // ==========================================================================
+  static Future<Uint8List> downloadExcelFromOneDrive(String shareUrl) async {
+    final cleanUrl = shareUrl.trim();
+    if (cleanUrl.isEmpty) {
+      throw Exception('Link OneDrive belum diisi.');
+    }
+
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 25);
+    client.autoUncompress = true;
+
+    final Map<String, String> cookieJar = {};
+
+    void storeCookies(HttpClientResponse res) {
+      for (final c in res.cookies) {
+        if (c.name.isNotEmpty) {
+          cookieJar[c.name] = c.value;
+        }
+      }
+    }
+
+    String buildCookieHeader() {
+      if (cookieJar.isEmpty) return '';
+      return cookieJar.entries.map((e) => '${e.key}=${e.value}').join('; ');
+    }
+
+    Future<MapEntry<Uri, Uint8List>> fetchFollowingRedirects(Uri startUri) async {
+      Uri current = startUri;
+      for (int hop = 0; hop < 12; hop++) {
+        final req = await client.getUrl(current);
+        req.followRedirects = false;
+        req.headers.set(
+          HttpHeaders.userAgentHeader,
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+        );
+        req.headers.set(
+          HttpHeaders.acceptHeader,
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/octet-stream,text/html,*/*',
+        );
+        final cookieStr = buildCookieHeader();
+        if (cookieStr.isNotEmpty) {
+          req.headers.set(HttpHeaders.cookieHeader, cookieStr);
+        }
+
+        final res = await req.close().timeout(const Duration(seconds: 30));
+        storeCookies(res);
+
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          await res.drain<void>();
+          final loc = res.headers.value(HttpHeaders.locationHeader);
+          if (loc == null || loc.isEmpty) break;
+          current = current.resolve(loc);
+          continue;
+        }
+
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in res) {
+          builder.add(chunk);
+        }
+        return MapEntry(current, builder.toBytes());
+      }
+      return MapEntry(current, Uint8List(0));
+    }
+
+    bool isZipXlsx(Uint8List b) =>
+        b.length >= 4 &&
+        b[0] == 0x50 &&
+        b[1] == 0x4B &&
+        b[2] == 0x03 &&
+        b[3] == 0x04;
+
+    try {
+      // Strategi 1: Endpoint resmi OneDrive Public Shares API (u!base64url)
+      try {
+        final b64 = base64Url
+            .encode(utf8.encode(cleanUrl))
+            .replaceAll('=', '');
+        final apiUri = Uri.parse(
+            'https://api.onedrive.com/v1.0/shares/u!$b64/root/content');
+        final apiRes = await fetchFollowingRedirects(apiUri);
+        if (isZipXlsx(apiRes.value)) {
+          return apiRes.value;
+        }
+      } catch (_) {}
+
+      // Strategi 2: Ikuti redirect 1drv.ms sambil menyimpan session cookie
+      final initialUri = Uri.parse(cleanUrl);
+      final firstResult = await fetchFollowingRedirects(initialUri);
+      if (isZipXlsx(firstResult.value)) {
+        return firstResult.value;
+      }
+
+      final resolvedUri = firstResult.key;
+      final List<Uri> candidateUris = [];
+
+      // Ubah /edit.aspx, /view.aspx, atau /redir menjadi endpoint download
+      final pathLower = resolvedUri.path.toLowerCase();
+      if (pathLower.contains('onedrive') ||
+          resolvedUri.host.toLowerCase().contains('onedrive.live.com') ||
+          resolvedUri.host.toLowerCase().contains('sharepoint.com')) {
+        if (pathLower.endsWith('/edit.aspx') ||
+            pathLower.endsWith('/view.aspx') ||
+            pathLower.endsWith('/redir')) {
+          final basePath = resolvedUri.path.replaceAll(
+            RegExp(r'/(edit\.aspx|view\.aspx|redir)$', caseSensitive: false),
+            '',
+          );
+          candidateUris.add(resolvedUri.replace(path: '$basePath/download'));
+          candidateUris
+              .add(resolvedUri.replace(path: '$basePath/download.aspx'));
+        }
+
+        final qp = Map<String, String>.from(resolvedUri.queryParameters);
+        qp['download'] = '1';
+        candidateUris.add(resolvedUri.replace(queryParameters: qp));
+      }
+
+      // Tambahkan parameter download=1 langsung ke URL awal
+      final initQp = Map<String, String>.from(initialUri.queryParameters);
+      initQp['download'] = '1';
+      candidateUris.add(initialUri.replace(queryParameters: initQp));
+
+      for (final cand in candidateUris) {
+        try {
+          final res = await fetchFollowingRedirects(cand);
+          if (isZipXlsx(res.value)) {
+            return res.value;
+          }
+        } catch (_) {}
+      }
+
+      // Strategi 3: Ekstrak URL download langsung dari halaman HTML OneDrive
+      if (firstResult.value.isNotEmpty) {
+        final html = utf8.decode(firstResult.value, allowMalformed: true);
+        final urlPatterns = [
+          RegExp(r'"downloadUrl"\s*:\s*"([^"]+)"'),
+          RegExp(r'"FileGetUrl"\s*:\s*"([^"]+)"'),
+          RegExp(r'https://[^"\\\s]+/download\.aspx\?[^"\\\s]+'),
+        ];
+
+        for (final pat in urlPatterns) {
+          final m = pat.firstMatch(html);
+          if (m != null) {
+            String rawFound = m.groupCount >= 1 ? (m.group(1) ?? '') : (m.group(0) ?? '');
+            rawFound = rawFound
+                .replaceAll(r'\u0026', '&')
+                .replaceAll(r'\/', '/')
+                .replaceAll('&amp;', '&');
+            if (rawFound.startsWith('http')) {
+              try {
+                final res = await fetchFollowingRedirects(Uri.parse(rawFound));
+                if (isZipXlsx(res.value)) {
+                  return res.value;
+                }
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      throw Exception(
+        'File Excel belum berhasil diunduh dari OneDrive.\n'
+        'Pastikan:\n'
+        '1. Koneksi internet aktif.\n'
+        '2. Link OneDrive disetel ke "Anyone with the link can view" (Siapa saja yang memiliki tautan dapat melihat).',
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  // ==========================================================================
+  // PARSER SPREADSHEET (.XLSX DIRECT XML, .XLS HTML/TEKS, .CSV)
   // ==========================================================================
   static Map<String, List<List<String>>> parseSpreadsheetBytes(
     Uint8List bytes,
@@ -574,20 +710,171 @@ class BillingDbHelper {
     return rows;
   }
 
+  // ==========================================================================
+  // EKSTRAKSI KHUSUS TABEL "BELUM TUNTAS" (DI BAWAH TABEL JADWAL)
+  // ==========================================================================
+  static ParsedBelumTuntasTable extractBelumTuntasTable(
+    Map<String, List<List<String>>> sheetsMap,
+  ) {
+    // Jika workbook juga memiliki sheet PENGIRIM, kumpulkan nomor HP sebagai bonus
+    final Map<String, List<String>> extraPhoneMap = {};
+    for (final entry in sheetsMap.entries) {
+      final sUpper = entry.key.toUpperCase();
+      final preview = entry.value.take(4).map((r) => r.join(' ')).join(' ').toUpperCase();
+      if (sUpper.contains('PENGIRIM') || preview.contains('PENGIRIM')) {
+        for (final row in entry.value.skip(1)) {
+          if (row.length >= 3) {
+            final tipe = row[0].trim().toUpperCase();
+            if (tipe == 'YM') continue;
+            final phone = normalizePhone(row[1]);
+            final kode = row[2].trim().toUpperCase();
+            if (kode.isNotEmpty && phone.startsWith('08') && phone.length >= 9) {
+              extraPhoneMap.putIfAbsent(kode, () => []);
+              if (!extraPhoneMap[kode]!.contains(phone)) {
+                extraPhoneMap[kode]!.add(phone);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    bool isBelumTuntasBannerRow(List<String> row) {
+      final nonEmpty = row.map((c) => c.trim()).where((c) => c.isNotEmpty).toList();
+      if (nonEmpty.isEmpty || nonEmpty.length > 4) return false;
+      final joined = nonEmpty.join(' ').toUpperCase();
+      return joined.contains('BELUM TUNTAS');
+    }
+
+    bool isSummaryOrTotalRow(List<String> row) {
+      final nonEmpty = row.map((c) => c.trim()).where((c) => c.isNotEmpty).toList();
+      if (nonEmpty.isEmpty) return true;
+      final firstTwo = nonEmpty.take(2).join(' ').toUpperCase();
+      return firstTwo == 'TOTAL' ||
+          firstTwo.startsWith('TOTAL ') ||
+          firstTwo.startsWith('JUMLAH ') ||
+          firstTwo.startsWith('GRAND TOTAL');
+    }
+
+    // 1. Cari baris judul/marker "BELUM TUNTAS" di semua sheet (misal di bawah Tabel Jadwal)
+    for (final entry in sheetsMap.entries) {
+      final rows = entry.value;
+      int markerIdx = -1;
+      for (int r = 0; r < rows.length; r++) {
+        if (isBelumTuntasBannerRow(rows[r])) {
+          markerIdx = r;
+          break;
+        }
+      }
+
+      if (markerIdx != -1 && markerIdx + 1 < rows.length) {
+        final rawHeaderRow = rows[markerIdx + 1];
+        // Trim kolom kosong di ujung kanan
+        int lastNonEmptyCol = rawHeaderRow.length - 1;
+        while (lastNonEmptyCol >= 0 &&
+            rawHeaderRow[lastNonEmptyCol].trim().isEmpty) {
+          lastNonEmptyCol--;
+        }
+        final headers = lastNonEmptyCol >= 0
+            ? rawHeaderRow
+                .sublist(0, lastNonEmptyCol + 1)
+                .map((h) => h.trim())
+                .toList()
+            : rawHeaderRow.map((h) => h.trim()).toList();
+
+        final List<List<String>> dataRows = [];
+        for (int r = markerIdx + 2; r < rows.length; r++) {
+          final row = rows[r];
+          if (isBelumTuntasBannerRow(row)) break;
+          if (isSummaryOrTotalRow(row)) continue;
+
+          final normalizedRow = List<String>.generate(
+            headers.length,
+            (c) => c < row.length ? row[c].trim() : '',
+          );
+          if (normalizedRow.any((c) => c.isNotEmpty)) {
+            dataRows.add(normalizedRow);
+          }
+        }
+
+        return ParsedBelumTuntasTable(
+          sourceSheet: entry.key,
+          headers: headers,
+          rows: dataRows,
+          extraPhoneMap: extraPhoneMap,
+        );
+      }
+    }
+
+    // 2. Fallback: Jika ada sheet yang memang bernama "Belum Tuntas" tanpa banner di atasnya
+    for (final entry in sheetsMap.entries) {
+      if (entry.key.toUpperCase().contains('BELUM TUNTAS') &&
+          entry.value.length >= 2) {
+        final rows = entry.value;
+        final rawHeaderRow = rows.first;
+        int lastNonEmptyCol = rawHeaderRow.length - 1;
+        while (lastNonEmptyCol >= 0 &&
+            rawHeaderRow[lastNonEmptyCol].trim().isEmpty) {
+          lastNonEmptyCol--;
+        }
+        final headers = lastNonEmptyCol >= 0
+            ? rawHeaderRow
+                .sublist(0, lastNonEmptyCol + 1)
+                .map((h) => h.trim())
+                .toList()
+            : rawHeaderRow.map((h) => h.trim()).toList();
+
+        final List<List<String>> dataRows = [];
+        for (int r = 1; r < rows.length; r++) {
+          final row = rows[r];
+          if (isSummaryOrTotalRow(row)) continue;
+          final normalizedRow = List<String>.generate(
+            headers.length,
+            (c) => c < row.length ? row[c].trim() : '',
+          );
+          if (normalizedRow.any((c) => c.isNotEmpty)) {
+            dataRows.add(normalizedRow);
+          }
+        }
+
+        return ParsedBelumTuntasTable(
+          sourceSheet: entry.key,
+          headers: headers,
+          rows: dataRows,
+          extraPhoneMap: extraPhoneMap,
+        );
+      }
+    }
+
+    throw Exception(
+      'Tabel "BELUM TUNTAS" tidak ditemukan di dalam file.\n'
+      'Pastikan di dalam sheet terdapat judul bagian bertuliskan "BELUM TUNTAS" tepat di atas baris nama kolom tabelnya.',
+    );
+  }
+
   static int parseOtomaxNumber(String raw) {
     String str = raw.trim();
     if (str.isEmpty) return 0;
+
+    bool isAccountingNeg = false;
+    if (str.startsWith('(') && str.endsWith(')')) {
+      isAccountingNeg = true;
+      str = str.substring(1, str.length - 1).trim();
+    }
+
     str = str.replaceAll(RegExp(r'[Rr][Pp]'), '').replaceAll(' ', '');
 
+    int val = 0;
     if (RegExp(r'^-?\d+\.\d{1,2}$').hasMatch(str)) {
-      return double.tryParse(str)?.round() ?? 0;
-    }
-    if (RegExp(r'^-?\d+,\d{1,2}$').hasMatch(str)) {
-      return double.tryParse(str.replaceAll(',', '.'))?.round() ?? 0;
+      val = double.tryParse(str)?.round() ?? 0;
+    } else if (RegExp(r'^-?\d+,\d{1,2}$').hasMatch(str)) {
+      val = double.tryParse(str.replaceAll(',', '.'))?.round() ?? 0;
+    } else {
+      str = str.replaceAll('.', '').replaceAll(',', '');
+      val = int.tryParse(str) ?? 0;
     }
 
-    str = str.replaceAll('.', '').replaceAll(',', '');
-    return int.tryParse(str) ?? 0;
+    return isAccountingNeg ? -val.abs() : val;
   }
 
   static DateTime? parseOtomaxDate(String raw) {
@@ -655,41 +942,19 @@ class BillingDbHelper {
 
   static bool _isTruthy(String val) {
     final v = val.trim().toUpperCase();
-    return v == 'TRUE' || v == '1' || v == 'YA' || v == 'YES' || v == 'Y';
-  }
-
-  static bool isDepositValid(int nominal, String keterangan) {
-    if (nominal <= 0) return false;
-    final ket = keterangan.toLowerCase();
-    const invalidKeywords = [
-      'tarik',
-      'ditarik',
-      'batal',
-      'cancel',
-      'koreksi',
-      'refund',
-      'reversal',
-    ];
-    for (final kw in invalidKeywords) {
-      if (ket.contains(kw)) return false;
-    }
-    return true;
+    return v == 'TRUE' ||
+        v == '1' ||
+        v == 'YA' ||
+        v == 'YES' ||
+        v == 'Y' ||
+        v == 'SUSPEND' ||
+        v == 'V' ||
+        v == '✓';
   }
 
   String _cell(List<String> row, int idx) {
     if (idx < 0 || idx >= row.length) return '';
     return row[idx].trim();
-  }
-
-  int _findHeaderRowIndex(List<List<String>> rows, List<String> keywords) {
-    final limit = rows.length < 10 ? rows.length : 10;
-    for (int r = 0; r < limit; r++) {
-      final joined = rows[r].map((c) => c.toLowerCase().trim()).join(' | ');
-      for (final kw in keywords) {
-        if (joined.contains(kw)) return r;
-      }
-    }
-    return 0;
   }
 
   String _nowTimestamp() {
@@ -702,114 +967,172 @@ class BillingDbHelper {
   }
 
   // ==========================================================================
-  // 1. IMPOR MASTER RS
+  // IMPOR 1 PINTU: HANYA TABEL BELUM TUNTAS (DARI ONEDRIVE MAUPUN FILE LOKAL)
   // ==========================================================================
-  Future<String> importMasterRsRows(
-      List<List<String>> rows, String sheetName) async {
-    if (rows.length < 2) {
-      throw Exception('Sheet "$sheetName" kosong atau hanya berisi judul kolom.');
-    }
+  Future<String> importBelumTuntasWorkbook(
+    Map<String, List<List<String>>> sheetsMap, {
+    String sourceLabel = 'Excel',
+  }) async {
+    final parsed = extractBelumTuntasTable(sheetsMap);
+    final headers = parsed.headers;
+    final lowerHeaders = headers.map((h) => h.toLowerCase().trim()).toList();
 
-    final headerRowIdx = _findHeaderRowIndex(
-      rows,
-      ['kode reseller', 'limit saldo', 'nnama reseller', 'nama reseller'],
-    );
-    if (headerRowIdx + 1 >= rows.length) {
-      throw Exception('Sheet "$sheetName" tidak memiliki baris data RS.');
-    }
-
-    final headers =
-        rows[headerRowIdx].map((c) => c.toLowerCase().trim()).toList();
-
-    int idxAktif = headers.indexWhere((h) => h == 'aktif');
-    int idxSuspend = headers.indexWhere((h) => h == 'suspend');
-    int idxStatus = headers.indexWhere((h) => h.contains('status'));
-    int idxUpline = headers.indexWhere((h) => h.contains('upline'));
-    int idxKode = headers.indexWhere((h) =>
-        h == 'kode reseller' ||
-        h == 'kode rs' ||
+    int idxKode = lowerHeaders.indexWhere((h) =>
+        h == 'id' ||
         h == 'kode' ||
-        h == 'id reseller' ||
-        h == 'id');
-    int idxNama = headers.indexWhere((h) =>
-        h == 'nnama reseller' ||
+        h == 'kode rs' ||
+        h == 'kode reseller' ||
+        h == 'id rs' ||
+        h == 'id reseller');
+    int idxNama = lowerHeaders.indexWhere((h) =>
+        h == 'nama toko' ||
         h == 'nama reseller' ||
+        h == 'nnama reseller' ||
         h == 'nama rs' ||
         h == 'nama' ||
-        (h.contains('nama') && !h.contains('pemilik')));
-    int idxLimit = headers.indexWhere((h) => h.contains('limit'));
-    int idxSaldo = headers.indexWhere((h) => h == 'saldo');
-    int idxPemilik = headers.indexWhere((h) => h.contains('pemilik'));
-    int idxKet = headers
-        .indexWhere((h) => h.contains('keterangan') || h.contains('jadwal'));
-    int idxAktivitas = headers.indexWhere((h) =>
-        h.contains('aktif terakhir') ||
+        (h.contains('nama') && !h.contains('pemilik') && !h.contains('penjab')));
+    int idxUpline = lowerHeaders.indexWhere((h) => h.contains('upline'));
+    int idxPemilik = lowerHeaders.indexWhere((h) =>
+        h.contains('penjab') || h.contains('pemilik') || h.contains('pic'));
+    int idxJadwal = lowerHeaders.indexWhere((h) =>
+        h.contains('jadwal') || h.contains('kategori') || h.contains('hari'));
+    int idxKet = lowerHeaders.indexWhere((h) =>
+        h.contains('keterangan') || h == 'ket' || h.contains('status'));
+    int idxSuspend =
+        lowerHeaders.indexWhere((h) => h == 'sus' || h.contains('suspend'));
+    int idxAktif = lowerHeaders.indexWhere((h) => h == 'aktif');
+    int idxAktivitas = lowerHeaders.indexWhere((h) =>
         h.contains('aktivitas') ||
-        h.contains('tgl'));
-
-    if (idxKode == -1) {
-      idxAktif = 0;
-      idxSuspend = 1;
-      idxUpline = 2;
-      idxKode = 3;
-      idxNama = 4;
-      idxLimit = 5;
-      idxSaldo = 6;
-      idxPemilik = 7;
-      idxKet = 8;
-      idxAktivitas = 9;
-    }
+        h.contains('aktif terakhir') ||
+        h.contains('jatuh tempo') ||
+        h.contains('tgl') ||
+        h.contains('tanggal'));
+    int idxLimit = lowerHeaders.indexWhere((h) => h.contains('limit'));
+    int idxSaldo = lowerHeaders.indexWhere((h) =>
+        h == 'saldo' ||
+        h.contains('sisa saldo') ||
+        h.contains('sisa deposit'));
+    int idxTagihan = lowerHeaders.indexWhere((h) =>
+        h.contains('tagihan') ||
+        h.contains('nominal') ||
+        h.contains('piutang') ||
+        h.contains('hutang'));
+    int idxPhone = lowerHeaders.indexWhere((h) =>
+        h.contains('hp') ||
+        h.contains('wa') ||
+        h.contains('telp') ||
+        h.contains('nomor') ||
+        h.contains('pengirim') ||
+        h.contains('kontak'));
 
     final db = await instance.database;
     int importedCount = 0;
 
+    await setSetting('belum_tuntas_headers', jsonEncode(headers));
+
     await db.transaction((txn) async {
-      await txn.delete('resellers');
+      await txn.delete('belum_tuntas_items');
       final batch = txn.batch();
 
-      for (int i = headerRowIdx + 1; i < rows.length; i++) {
-        final row = rows[i];
-        final kode = _cell(row, idxKode).toUpperCase();
-        if (kode.isEmpty) continue;
+      for (int i = 0; i < parsed.rows.length; i++) {
+        final row = parsed.rows[i];
+        String kode = _cell(row, idxKode).toUpperCase();
+        String nama = _cell(row, idxNama);
 
-        bool isAktif = true;
-        bool isSuspend = false;
-
-        if (idxAktif >= 0 || idxSuspend >= 0) {
-          isAktif = idxAktif >= 0 ? _isTruthy(_cell(row, idxAktif)) : true;
-          isSuspend =
-              idxSuspend >= 0 ? _isTruthy(_cell(row, idxSuspend)) : false;
-        } else if (idxStatus >= 0) {
-          final rawStatus = _cell(row, idxStatus).toUpperCase();
-          isSuspend =
-              rawStatus.contains('SUSPEND') || rawStatus.contains('BLOKIR');
-          isAktif = !(rawStatus.contains('NON') ||
-              rawStatus.contains('TIDAK') ||
-              rawStatus.contains('PASIF'));
+        // Jika kolom ID tidak terdeteksi oleh nama header, cari sel pertama berbentuk kode RS (misal BEP1234)
+        if (kode.isEmpty) {
+          for (int c = 0; c < row.length; c++) {
+            final v = row[c].trim().toUpperCase();
+            if (RegExp(r'^[A-Z]{2,6}\d{2,8}$').hasMatch(v)) {
+              kode = v;
+              if (nama.isEmpty && c + 1 < row.length) {
+                nama = row[c + 1].trim();
+              }
+              break;
+            }
+          }
         }
 
-        final statusAkun = isAktif ? 'AKTIF' : 'NONAKTIF';
-        final rawAktifTerakhir = _cell(row, idxAktivitas);
-        final dtAktif = parseOtomaxDate(rawAktifTerakhir);
-        final displayAktif = formatDisplayDate(rawAktifTerakhir, dtAktif);
+        if (kode.isEmpty && nama.isEmpty) continue;
+        if (kode.isEmpty) kode = 'ROW-${i + 1}';
 
-        batch.insert(
-          'resellers',
-          {
-            'kode': kode,
-            'status': statusAkun,
-            'is_aktif': isAktif ? 1 : 0,
-            'is_suspend': isSuspend ? 1 : 0,
-            'kode_upline': _cell(row, idxUpline).toUpperCase(),
-            'nama': _cell(row, idxNama),
-            'limit_saldo': parseOtomaxNumber(_cell(row, idxLimit)),
-            'saldo': parseOtomaxNumber(_cell(row, idxSaldo)),
-            'nama_pemilik': _cell(row, idxPemilik),
-            'keterangan': _cell(row, idxKet),
-            'tgl_aktivitas': displayAktif,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        final upline = _cell(row, idxUpline).toUpperCase();
+        final pemilik = _cell(row, idxPemilik);
+        final jadwal = _cell(row, idxJadwal);
+        final ket = _cell(row, idxKet);
+
+        bool isSuspend =
+            idxSuspend >= 0 ? _isTruthy(_cell(row, idxSuspend)) : false;
+        bool isAktif =
+            idxAktif >= 0 ? _isTruthy(_cell(row, idxAktif)) : true;
+        if (ket.toUpperCase().contains('SUSPEND')) isSuspend = true;
+        if (ket.toUpperCase().contains('NONAKTIF') ||
+            ket.toUpperCase().contains('NON AKTIF')) {
+          isAktif = false;
+        }
+
+        final rawTgl = _cell(row, idxAktivitas);
+        final dtTgl = parseOtomaxDate(rawTgl);
+        final displayTgl = formatDisplayDate(rawTgl, dtTgl);
+
+        final limitSaldo =
+            idxLimit >= 0 ? parseOtomaxNumber(_cell(row, idxLimit)) : 0;
+
+        int saldo = 0;
+        int tagihan = 0;
+        if (idxSaldo >= 0) {
+          saldo = parseOtomaxNumber(_cell(row, idxSaldo));
+          tagihan = saldo < 0 ? saldo.abs() : 0;
+        }
+        if (idxTagihan >= 0) {
+          final nom = parseOtomaxNumber(_cell(row, idxTagihan));
+          if (nom != 0) {
+            tagihan = nom.abs();
+            if (idxSaldo == -1) saldo = -tagihan;
+          }
+        }
+
+        // Jika saldo & tagihan tidak terdeteksi lewat nama kolom, ambil angka negatif terbesar di baris tsb
+        if (idxSaldo == -1 && idxTagihan == -1) {
+          for (final cell in row) {
+            final numVal = parseOtomaxNumber(cell);
+            if (numVal < 0) {
+              saldo = numVal;
+              tagihan = numVal.abs();
+              break;
+            }
+          }
+        }
+
+        final List<String> phones = [];
+        if (idxPhone >= 0) {
+          final p = normalizePhone(_cell(row, idxPhone));
+          if (p.startsWith('08') && p.length >= 9) {
+            phones.add(p);
+          }
+        }
+        if (parsed.extraPhoneMap.containsKey(kode)) {
+          for (final p in parsed.extraPhoneMap[kode]!) {
+            if (!phones.contains(p)) phones.add(p);
+          }
+        }
+
+        batch.insert('belum_tuntas_items', {
+          'kode': kode,
+          'nama': nama,
+          'kode_upline': upline,
+          'nama_pemilik': pemilik,
+          'jadwal': jadwal,
+          'keterangan': ket,
+          'tgl_aktivitas': displayTgl,
+          'limit_saldo': limitSaldo,
+          'saldo': saldo,
+          'tagihan': tagihan,
+          'is_aktif': isAktif ? 1 : 0,
+          'is_suspend': isSuspend ? 1 : 0,
+          'phones_json': jsonEncode(phones),
+          'raw_values_json': jsonEncode(row),
+        });
         importedCount++;
       }
 
@@ -818,244 +1141,16 @@ class BillingDbHelper {
 
     if (importedCount == 0) {
       throw Exception(
-          '0 baris terbaca dari "$sheetName". Pastikan kolom "KODE RESELLER" tersedia.');
+        '0 baris data terbaca pada tabel "BELUM TUNTAS" di sheet "${parsed.sourceSheet}".',
+      );
     }
 
-    return 'Berhasil mengimpor $importedCount akun Master RS ($sheetName).';
+    return 'Berhasil mengambil $importedCount data dari tabel BELUM TUNTAS ($sourceLabel • Sheet: ${parsed.sourceSheet}).\n'
+        'Kolom terbaca (${headers.length}): ${headers.join(", ")}';
   }
 
   // ==========================================================================
-  // 2. IMPOR HISTORI DEPOSIT
-  // ==========================================================================
-  Future<String> importDepositRows(
-      List<List<String>> rows, String sheetName) async {
-    if (rows.length < 2) {
-      throw Exception('Sheet "$sheetName" kosong.');
-    }
-
-    final headerRowIdx = _findHeaderRowIndex(
-      rows,
-      ['jumlah', 'saldo akhir', 'tanggal'],
-    );
-    if (headerRowIdx + 1 >= rows.length) {
-      throw Exception('Sheet "$sheetName" tidak memiliki baris data deposit.');
-    }
-
-    final headers =
-        rows[headerRowIdx].map((c) => c.toLowerCase().trim()).toList();
-
-    int idxTgl = headers.indexWhere((h) =>
-        h == 'tanggal' ||
-        h.contains('tgl') ||
-        h.contains('tanggal') ||
-        h.contains('waktu'));
-    int idxKode = headers.indexWhere((h) =>
-        h == 'kode reseller' ||
-        h.contains('kode') ||
-        (h.contains('reseller') && !h.contains('nama')) ||
-        h == 'id');
-    int idxNama = headers.indexWhere((h) =>
-        h == 'nama reseller' ||
-        h == 'nnama reseller' ||
-        h == 'nama' ||
-        h.contains('nama'));
-    int idxNominal = headers.indexWhere((h) =>
-        h == 'jumlah' ||
-        h.contains('jumlah') ||
-        h.contains('nominal') ||
-        h.contains('kredit') ||
-        h.contains('deposit'));
-    int idxSaldoAkhir =
-        headers.indexWhere((h) => h.contains('saldo akhir') || h == 'saldo');
-    int idxKet = headers.indexWhere((h) =>
-        h == 'keterangan' ||
-        h.contains('ket') ||
-        h.contains('catatan') ||
-        h.contains('berita'));
-
-    if (idxTgl == -1) idxTgl = 0;
-    if (idxKode == -1) idxKode = 1;
-    if (idxNama == -1) idxNama = 2;
-    if (idxNominal == -1) idxNominal = 3;
-    if (idxSaldoAkhir == -1) idxSaldoAkhir = 4;
-    if (idxKet == -1) idxKet = 5;
-
-    final db = await instance.database;
-    int totalRows = 0;
-    int validRows = 0;
-
-    await db.transaction((txn) async {
-      await txn.delete('deposit_history');
-      final batch = txn.batch();
-
-      for (int i = headerRowIdx + 1; i < rows.length; i++) {
-        final row = rows[i];
-        final kode = _cell(row, idxKode).toUpperCase();
-        if (kode.isEmpty) continue;
-
-        final rawDateStr = _cell(row, idxTgl);
-        final parsedDt = parseOtomaxDate(rawDateStr);
-        final isoStr = parsedDt != null ? parsedDt.toIso8601String() : '';
-        final displayDate = formatDisplayDate(rawDateStr, parsedDt);
-
-        final namaRs = _cell(row, idxNama);
-        final nominal = parseOtomaxNumber(_cell(row, idxNominal));
-        final saldoAkhir = parseOtomaxNumber(_cell(row, idxSaldoAkhir));
-        final ket = _cell(row, idxKet);
-        final valid = isDepositValid(nominal, ket);
-
-        batch.insert('deposit_history', {
-          'kode_rs': kode,
-          'nama_rs': namaRs,
-          'tanggal_raw': displayDate,
-          'tanggal_iso': isoStr,
-          'nominal': nominal,
-          'saldo_akhir': saldoAkhir,
-          'keterangan': ket,
-          'is_valid': valid ? 1 : 0,
-        });
-
-        totalRows++;
-        if (valid) validRows++;
-      }
-
-      await batch.commit(noResult: true);
-    });
-
-    if (totalRows == 0) {
-      throw Exception('0 mutasi deposit terbaca dari "$sheetName".');
-    }
-
-    return 'Berhasil mengimpor $totalRows mutasi deposit ($validRows deposit valid, ${totalRows - validRows} ditarik/batal).';
-  }
-
-  // ==========================================================================
-  // 3. IMPOR DATA PENGIRIM / NO. TELP RS
-  // ==========================================================================
-  Future<String> importPhoneRows(
-      List<List<String>> rows, String sheetName) async {
-    if (rows.length < 2) {
-      throw Exception('Sheet "$sheetName" kosong.');
-    }
-
-    final headerRowIdx = _findHeaderRowIndex(
-      rows,
-      ['pengirim', 'tipe'],
-    );
-    if (headerRowIdx + 1 >= rows.length) {
-      throw Exception('Sheet "$sheetName" tidak memiliki baris data pengirim.');
-    }
-
-    final headers =
-        rows[headerRowIdx].map((c) => c.toLowerCase().trim()).toList();
-
-    int idxTipe = headers.indexWhere((h) => h == 'tipe' || h.contains('jenis'));
-    int idxPhone = headers.indexWhere((h) =>
-        h == 'pengirim' ||
-        h.contains('pengirim') ||
-        h.contains('telp') ||
-        h.contains('hp') ||
-        h.contains('nomor') ||
-        h.contains('tujuan'));
-    int idxKode = headers.indexWhere((h) =>
-        h == 'kode reseller' ||
-        h.contains('kode') ||
-        (h.contains('reseller') && !h.contains('nama')) ||
-        h == 'id');
-    int idxNama = headers.indexWhere((h) =>
-        h == 'nama reseller' || h == 'nama' || h.contains('nama'));
-
-    if (idxTipe == -1) idxTipe = 0;
-    if (idxPhone == -1) idxPhone = 1;
-    if (idxKode == -1) idxKode = 2;
-    if (idxNama == -1) idxNama = 3;
-
-    final db = await instance.database;
-    int count = 0;
-
-    await db.transaction((txn) async {
-      await txn.delete('reseller_phones');
-      final batch = txn.batch();
-
-      for (int i = headerRowIdx + 1; i < rows.length; i++) {
-        final row = rows[i];
-        final tipe = _cell(row, idxTipe).toUpperCase();
-        if (tipe == 'YM') continue;
-
-        final kode = _cell(row, idxKode).toUpperCase();
-        final rawPhone = _cell(row, idxPhone);
-        final phone = normalizePhone(rawPhone);
-        if (kode.isEmpty || phone.length < 9 || !phone.startsWith('08')) {
-          continue;
-        }
-
-        final namaRs = _cell(row, idxNama);
-        final label = tipe.isEmpty ? 'WA/SMS' : tipe;
-
-        batch.insert(
-          'reseller_phones',
-          {
-            'kode_rs': kode,
-            'nama_rs': namaRs,
-            'phone_number': phone,
-            'label': label,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-        count++;
-      }
-
-      await batch.commit(noResult: true);
-    });
-
-    if (count == 0) {
-      throw Exception('0 nomor telepon WA/SMS terbaca dari "$sheetName".');
-    }
-
-    return 'Berhasil mengimpor $count nomor pengirim WA/SMS RS.';
-  }
-
-  // ==========================================================================
-  // 4. IMPOR SEMUA SHEET SEKALIGUS DARI 1 FILE EXCEL
-  // ==========================================================================
-  Future<String> importAllFromWorkbook(
-      Map<String, List<List<String>>> sheetsMap) async {
-    final List<String> logs = [];
-
-    for (final entry in sheetsMap.entries) {
-      final nameUpper = entry.key.toUpperCase();
-      final rows = entry.value;
-      if (rows.length < 2) continue;
-
-      final headerLine = rows
-          .take(5)
-          .map((r) => r.join(' '))
-          .join(' ')
-          .toUpperCase();
-
-      if (nameUpper.contains('MASTER') ||
-          (headerLine.contains('LIMIT SALDO') && headerLine.contains('SALDO'))) {
-        logs.add(await importMasterRsRows(rows, entry.key));
-      } else if (nameUpper.contains('MUTASI') ||
-          nameUpper.contains('DEPOSIT') ||
-          (headerLine.contains('JUMLAH') && headerLine.contains('TANGGAL'))) {
-        logs.add(await importDepositRows(rows, entry.key));
-      } else if (nameUpper.contains('PENGIRIM') ||
-          headerLine.contains('PENGIRIM')) {
-        logs.add(await importPhoneRows(rows, entry.key));
-      }
-    }
-
-    if (logs.isEmpty) {
-      throw Exception(
-          'Tidak ditemukan sheet MASTER RS, MUTASI DEPOSIT, atau PENGIRIM di file ini.');
-    }
-
-    return logs.join('\n\n');
-  }
-
-  // ==========================================================================
-  // 5. CATATAN FOLLOW-UP & JANJI BAYAR + PILIHAN REKAP FOLLOW-UP
+  // CATATAN FOLLOW-UP & JANJI BAYAR + PILIHAN REKAP FOLLOW-UP
   // ==========================================================================
   Future<void> addFollowUpNote({
     required String kodeRs,
@@ -1147,36 +1242,10 @@ class BillingDbHelper {
         .toList();
   }
 
-  // ==========================================================================
-  // STATISTIK & QUERY DATA GABUNGAN UNTUK 3 TAB
-  // ==========================================================================
-  Future<DatabaseStats> getStats() async {
+  Future<List<BelumTuntasItem>> getAllBelumTuntasItems() async {
     final db = await instance.database;
-    final mCount = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM resellers')) ??
-        0;
-    final dCount = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM deposit_history')) ??
-        0;
-    final pCount = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM reseller_phones')) ??
-        0;
-    return DatabaseStats(
-      masterCount: mCount,
-      depositCount: dCount,
-      phoneCount: pCount,
-    );
-  }
-
-  Future<List<ResellerSummary>> getAllResellerSummaries() async {
-    final db = await instance.database;
-    final rsRows = await db.query('resellers', orderBy: 'saldo ASC, nama ASC');
-    final depRows = await db.query(
-      'deposit_history',
-      where: 'is_valid = 1',
-      orderBy: 'tanggal_iso DESC',
-    );
-    final phoneRows = await db.query('reseller_phones');
+    final headers = await getSavedHeaders();
+    final rows = await db.query('belum_tuntas_items', orderBy: 'id ASC');
     final noteRows = await db.query('reseller_notes', orderBy: 'id DESC');
     final rekapRows = await db.query('rekap_items');
 
@@ -1184,23 +1253,9 @@ class BillingDbHelper {
       for (final row in rekapRows) row['kode_rs'].toString().toUpperCase()
     };
 
-    final Map<String, Map<String, dynamic>> latestValidDeposit = {};
-    for (final d in depRows) {
-      final k = d['kode_rs'].toString();
-      if (!latestValidDeposit.containsKey(k)) {
-        latestValidDeposit[k] = d;
-      }
-    }
-
-    final Map<String, List<String>> phoneMap = {};
-    for (final p in phoneRows) {
-      final k = p['kode_rs'].toString();
-      phoneMap.putIfAbsent(k, () => []).add(p['phone_number'].toString());
-    }
-
     final Map<String, FollowUpNote> latestNoteMap = {};
     for (final n in noteRows) {
-      final k = n['kode_rs'].toString();
+      final k = n['kode_rs'].toString().toUpperCase();
       if (!latestNoteMap.containsKey(k)) {
         latestNoteMap[k] = FollowUpNote(
           id: n['id'] as int?,
@@ -1213,118 +1268,213 @@ class BillingDbHelper {
       }
     }
 
-    final now = DateTime.now();
-    final todayOnly = DateTime(now.year, now.month, now.day);
+    return rows.map((r) {
+      final kode = r['kode'].toString().toUpperCase();
+      List<String> phones = [];
+      try {
+        phones = (jsonDecode(r['phones_json'].toString()) as List<dynamic>)
+            .map((e) => e.toString())
+            .toList();
+      } catch (_) {}
 
-    return rsRows.map((r) {
-      final kode = r['kode'].toString();
-      final dep = latestValidDeposit[kode];
-      String? lastDepRaw;
-      int? diffDays;
+      List<String> rawVals = [];
+      try {
+        rawVals = (jsonDecode(r['raw_values_json'].toString()) as List<dynamic>)
+            .map((e) => e.toString())
+            .toList();
+      } catch (_) {}
 
-      if (dep != null) {
-        lastDepRaw = dep['tanggal_raw'].toString();
-        final iso = dep['tanggal_iso'].toString();
-        final dt = DateTime.tryParse(iso);
-        if (dt != null) {
-          final depDayOnly = DateTime(dt.year, dt.month, dt.day);
-          diffDays = todayOnly.difference(depDayOnly).inDays;
-        }
-      }
-
-      final rawStatus = (r['status'] ?? '').toString().toUpperCase();
-      final isAktif = r['is_aktif'] != null
-          ? (r['is_aktif'] as int) == 1
-          : !rawStatus.contains('NON');
-      final isSuspend = r['is_suspend'] != null
-          ? (r['is_suspend'] as int) == 1
-          : rawStatus.contains('SUSPEND');
-
-      return ResellerSummary(
+      return BelumTuntasItem(
         kode: kode,
-        isAktif: isAktif,
-        isSuspend: isSuspend,
-        kodeUpline: r['kode_upline'].toString(),
         nama: r['nama'].toString(),
-        limitSaldo: (r['limit_saldo'] as int?) ?? 0,
-        saldo: (r['saldo'] as int?) ?? 0,
+        kodeUpline: r['kode_upline'].toString(),
         namaPemilik: r['nama_pemilik'].toString(),
+        jadwal: r['jadwal'].toString(),
         keterangan: r['keterangan'].toString(),
         tglAktivitas: r['tgl_aktivitas'].toString(),
-        lastValidDepositDate: lastDepRaw,
-        daysSinceLastDeposit: diffDays,
-        phones: phoneMap[kode] ?? [],
+        limitSaldo: (r['limit_saldo'] as int?) ?? 0,
+        saldo: (r['saldo'] as int?) ?? 0,
+        tagihan: (r['tagihan'] as int?) ?? 0,
+        isAktif: (r['is_aktif'] as int?) == 1,
+        isSuspend: (r['is_suspend'] as int?) == 1,
+        phones: phones,
+        rawHeaders: headers,
+        rawValues: rawVals,
         latestNote: latestNoteMap[kode],
-        isInRekap: rekapSet.contains(kode.toUpperCase()),
+        isInRekap: rekapSet.contains(kode),
       );
     }).toList();
   }
+}
 
-  Future<List<DepositRecord>> getDepositHistoryForRs(String kodeRs) async {
-    final db = await instance.database;
-    final maps = await db.query(
-      'deposit_history',
-      where: 'kode_rs = ?',
-      whereArgs: [kodeRs.toUpperCase()],
-      orderBy: 'tanggal_iso DESC, id DESC',
+// ============================================================================
+// EKSPOR CADANGAN EXCEL (.XLSX) PERSIS STRUKTUR TABEL BELUM TUNTAS
+// ============================================================================
+class BelumTuntasExcelExporter {
+  static String _escapeXml(String input) {
+    final cleaned = input.replaceAll(
+      RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'),
+      '',
     );
-    return maps
-        .map((m) => DepositRecord(
-              id: m['id'] as int?,
-              kodeRs: m['kode_rs'].toString(),
-              namaRs: m['nama_rs'].toString(),
-              tanggalRaw: m['tanggal_raw'].toString(),
-              tanggalIso: m['tanggal_iso'].toString(),
-              nominal: (m['nominal'] as int?) ?? 0,
-              saldoAkhir: (m['saldo_akhir'] as int?) ?? 0,
-              keterangan: m['keterangan'].toString(),
-              isValid: (m['is_valid'] as int?) == 1,
-            ))
-        .toList();
+    return cleaned
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;');
   }
 
-  Future<List<DepositRecord>> getAllDepositRecords() async {
-    final db = await instance.database;
-    final maps = await db.rawQuery('''
-      SELECT d.*,
-             CASE WHEN TRIM(d.nama_rs) != '' THEN d.nama_rs ELSE COALESCE(r.nama, '') END AS resolved_nama
-      FROM deposit_history d
-      LEFT JOIN resellers r ON d.kode_rs = r.kode
-      ORDER BY d.tanggal_iso DESC, d.id DESC
-    ''');
-    return maps
-        .map((m) => DepositRecord(
-              id: m['id'] as int?,
-              kodeRs: m['kode_rs'].toString(),
-              namaRs: m['resolved_nama'].toString(),
-              tanggalRaw: m['tanggal_raw'].toString(),
-              tanggalIso: m['tanggal_iso'].toString(),
-              nominal: (m['nominal'] as int?) ?? 0,
-              saldoAkhir: (m['saldo_akhir'] as int?) ?? 0,
-              keterangan: m['keterangan'].toString(),
-              isValid: (m['is_valid'] as int?) == 1,
-            ))
-        .toList();
+  static String _colIndexToLetters(int index) {
+    int n = index + 1;
+    final buf = StringBuffer();
+    while (n > 0) {
+      final rem = (n - 1) % 26;
+      buf.writeCharCode(65 + rem);
+      n = (n - 1) ~/ 26;
+    }
+    return buf.toString().split('').reversed.join();
   }
 
-  Future<List<PhoneRecord>> getAllPhoneRecords() async {
-    final db = await instance.database;
-    final maps = await db.rawQuery('''
-      SELECT p.*,
-             CASE WHEN TRIM(p.nama_rs) != '' THEN p.nama_rs ELSE COALESCE(r.nama, '') END AS resolved_nama
-      FROM reseller_phones p
-      LEFT JOIN resellers r ON p.kode_rs = r.kode
-      ORDER BY p.kode_rs ASC, p.id ASC
-    ''');
-    return maps
-        .map((m) => PhoneRecord(
-              id: m['id'] as int?,
-              kodeRs: m['kode_rs'].toString(),
-              namaRs: m['resolved_nama'].toString(),
-              phoneNumber: m['phone_number'].toString(),
-              label: m['label'].toString(),
-            ))
-        .toList();
+  static Uint8List buildBackupXlsx({
+    required List<String> headers,
+    required List<BelumTuntasItem> items,
+  }) {
+    final effectiveHeaders = headers.isNotEmpty
+        ? headers
+        : const [
+            'NO',
+            'SUS',
+            'UPLINE',
+            'ID',
+            'NAMA TOKO',
+            'PENJAB',
+            'JADWAL',
+            'AKTIVITAS TERAKHIR',
+            'LIMIT',
+            'SALDO',
+          ];
+
+    final sheetBuf = StringBuffer();
+    sheetBuf.writeln('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
+    sheetBuf.writeln(
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">');
+    sheetBuf.writeln('<sheetData>');
+
+    // Baris 1: Marker bagian "BELUM TUNTAS" agar 100% langsung terbaca saat impor ulang
+    sheetBuf.writeln(
+        '<row r="1"><c r="A1" t="inlineStr" s="1"><is><t>BELUM TUNTAS</t></is></c></row>');
+
+    // Baris 2: Nama Kolom Persis Seperti File Asli
+    sheetBuf.write('<row r="2">');
+    for (int c = 0; c < effectiveHeaders.length; c++) {
+      final ref = '${_colIndexToLetters(c)}2';
+      final val = _escapeXml(effectiveHeaders[c]);
+      sheetBuf.write(
+          '<c r="$ref" t="inlineStr" s="1"><is><t xml:space="preserve">$val</t></is></c>');
+    }
+    sheetBuf.writeln('</row>');
+
+    // Baris 3..N: Data Persis Seperti Tabel Belum Tuntas
+    for (int i = 0; i < items.length; i++) {
+      final rowNum = i + 3;
+      final item = items[i];
+      final values = item.rawValues.isNotEmpty
+          ? item.rawValues
+          : [
+              '${i + 1}',
+              item.isSuspend ? 'TRUE' : 'FALSE',
+              item.kodeUpline,
+              item.kode,
+              item.nama,
+              item.namaPemilik,
+              item.jadwal,
+              item.tglAktivitas,
+              '${item.limitSaldo}',
+              '${item.saldo}',
+            ];
+
+      sheetBuf.write('<row r="$rowNum">');
+      for (int c = 0; c < effectiveHeaders.length; c++) {
+        final ref = '${_colIndexToLetters(c)}$rowNum';
+        final rawCell = c < values.length ? values[c] : '';
+        final escaped = _escapeXml(rawCell);
+        sheetBuf.write(
+            '<c r="$ref" t="inlineStr"><is><t xml:space="preserve">$escaped</t></is></c>');
+      }
+      sheetBuf.writeln('</row>');
+    }
+
+    sheetBuf.writeln('</sheetData>');
+    sheetBuf.writeln('</worksheet>');
+
+    const contentTypesXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>''';
+
+    const rootRelsXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>''';
+
+    const workbookXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="BELUM TUNTAS" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>''';
+
+    const workbookRelsXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>''';
+
+    const stylesXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><sz val="11"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE0E7FF"/></patternFill></fill>
+  </fills>
+  <borders count="1">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+  </borders>
+  <cellStyleXfs count="1">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+  </cellStyleXfs>
+  <cellXfs count="2">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
+  </cellXfs>
+</styleSheet>''';
+
+    final archive = Archive();
+    void addXml(String path, String xml) {
+      final bytes = utf8.encode(xml);
+      archive.addFile(ArchiveFile(path, bytes.length, bytes));
+    }
+
+    addXml('[Content_Types].xml', contentTypesXml);
+    addXml('_rels/.rels', rootRelsXml);
+    addXml('xl/workbook.xml', workbookXml);
+    addXml('xl/_rels/workbook.xml.rels', workbookRelsXml);
+    addXml('xl/styles.xml', stylesXml);
+    addXml('xl/worksheets/sheet1.xml', sheetBuf.toString());
+
+    final zipped = ZipEncoder().encode(archive);
+    if (zipped == null) {
+      throw Exception('Gagal mengemas file Excel (.xlsx).');
+    }
+    return Uint8List.fromList(zipped);
   }
 }
 
@@ -1377,7 +1527,7 @@ class RekapExporter {
     final m = now.month.toString().padLeft(2, '0');
     final h = now.hour.toString().padLeft(2, '0');
     final min = now.minute.toString().padLeft(2, '0');
-    return 'Rekap_FollowUp_${now.year}$m${d}_$h$min';
+    return 'Rekap_BelumTuntas_${now.year}$m${d}_$h$min';
   }
 
   static TextPainter _makePainter(
@@ -1406,15 +1556,15 @@ class RekapExporter {
   }
 
   static Future<RekapExportBundle> generateReport(
-      List<ResellerSummary> items) async {
+      List<BelumTuntasItem> items) async {
     const double margin = 44.0;
-    const double tableWidth = pageWidth - (margin * 2); // 1512 px
+    const double tableWidth = pageWidth - (margin * 2);
     const double colNoW = 56.0;
     const double colRsW = 340.0;
     const double colTagihanW = 200.0;
     const double colStatusW = 250.0;
     const double colKetW =
-        tableWidth - colNoW - colRsW - colTagihanW - colStatusW; // 666 px
+        tableWidth - colNoW - colRsW - colTagihanW - colStatusW;
     const double cellPadX = 12.0;
     const double cellPadY = 11.0;
 
@@ -1437,15 +1587,15 @@ class RekapExporter {
       final statusTags =
           '${rs.statusAkunLabel}${rs.isSuspend ? " • SUSPEND" : ""} | Upline: $uplineLabel';
       final rsSub = rs.namaPemilik.isNotEmpty && rs.namaPemilik != '-'
-          ? '$statusTags\nPemilik: ${rs.namaPemilik}'
+          ? '$statusTags\nPenjab/Pemilik: ${rs.namaPemilik}'
           : statusTags;
 
       final tagihanMain = rs.tagihan > 0
           ? _formatRp(rs.tagihan)
           : 'Saldo: ${_formatRp(rs.saldo)}';
-      final tagihanSub = rs.daysSinceLastDeposit != null
-          ? 'Depo: ${rs.daysSinceLastDeposit} hari lalu'
-          : 'Belum ada depo';
+      final tagihanSub = rs.jadwal.isNotEmpty
+          ? 'Jadwal: ${rs.jadwal}'
+          : (rs.tglAktivitas.isNotEmpty ? 'Aktif: ${rs.tglAktivitas}' : '-');
 
       final statusMain =
           note != null ? note.statusFollowup : 'Belum Diinput Catatan';
@@ -1486,9 +1636,7 @@ class RekapExporter {
         tagihanSub,
         maxWidth: colTagihanW - cellPadX * 2,
         fontSize: 13.5,
-        color: rs.isOverdue7Days
-            ? const Color(0xFFB91C1C)
-            : const Color(0xFF475569),
+        color: const Color(0xFF475569),
       );
 
       final tpStatMain = _makePainter(
@@ -1605,7 +1753,7 @@ class RekapExporter {
       );
 
       final tpBannerTitle = _makePainter(
-        'REKAP HASIL FOLLOW-UP & PENAGIHAN RS',
+        'REKAP TAGIHAN BELUM TUNTAS',
         maxWidth: 1050,
         fontSize: 28,
         fontWeight: FontWeight.bold,
@@ -1614,7 +1762,7 @@ class RekapExporter {
       tpBannerTitle.paint(canvas, const Offset(margin + 24, margin + 18));
 
       final tpBannerSub = _makePainter(
-        'OtoMax Collection Tool  •  Dicetak: $printedAt',
+        'Cek Tagihan Belum Tuntas  •  Dicetak: $printedAt',
         maxWidth: 1050,
         fontSize: 16,
         color: const Color(0xFFC7D2FE),
@@ -1662,7 +1810,7 @@ class RekapExporter {
         tpSum1.paint(canvas, Offset(margin + 24, yCursor + 20));
 
         final tpSum2 = _makePainter(
-          'Total Tagihan Terpilih: ${_formatRp(totalTagihan)}',
+          'Total Tagihan: ${_formatRp(totalTagihan)}',
           maxWidth: 560,
           fontSize: 18,
           fontWeight: FontWeight.bold,
@@ -1783,7 +1931,7 @@ class RekapExporter {
 
       final footerY = pageHeight - margin - 24;
       final tpFooterLeft = _makePainter(
-        'Rekap Follow-Up Penagihan RS • New Label Store Dev',
+        'Cek Tagihan Belum Tuntas • New Label Store Dev',
         maxWidth: 900,
         fontSize: 14,
         color: const Color(0xFF64748B),
@@ -1851,7 +1999,7 @@ class RekapExporter {
 
 class _PreparedRow {
   final int number;
-  final ResellerSummary rs;
+  final BelumTuntasItem rs;
   final double rowHeight;
   final TextPainter tpRsTitle;
   final TextPainter tpRsSub;
@@ -2066,7 +2214,6 @@ class _DynamicJpegEncoder {
       if ((lengths[s] ?? 0) > 16) lengths[s] = 16;
     }
 
-    // Pastikan Kraft sum < 65536 sehingga codeword semua-1 (111...1) tidak pernah dipakai simbol nyata
     int kraftSum() =>
         lengths.values.fold<int>(0, (acc, len) => acc + (1 << (16 - len)));
 
