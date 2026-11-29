@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import '../models/billing_models.dart';
@@ -98,7 +97,7 @@ class SpreadsheetParser {
   }
 
   // ==========================================================================
-  // UNDUH FILE EXCEL DARI ONEDRIVE (TANPA PAKET HTTP EKSTERNAL)
+  // UNDUH FILE EXCEL DARI ONEDRIVE
   // ==========================================================================
   static String _toOneDriveShareApiUrl(String shareUrl) {
     final trimmed = shareUrl.trim();
@@ -116,7 +115,8 @@ class SpreadsheetParser {
   static Future<Uint8List> downloadExcelFromOneDrive(String url) async {
     final cleanUrl = url.trim();
     if (cleanUrl.isEmpty) {
-      throw Exception('Link OneDrive masih kosong. Ketuk tombol "OneDrive" untuk mengisi link.');
+      throw Exception(
+          'Link OneDrive masih kosong. Ketuk tombol "OneDrive" untuk mengisi link.');
     }
 
     final client = HttpClient();
@@ -128,9 +128,11 @@ class SpreadsheetParser {
       // 1. Coba Microsoft Shares API terlebih dahulu
       try {
         final apiUri = Uri.parse(_toOneDriveShareApiUrl(cleanUrl));
-        final apiReq = await client.getUrl(apiUri).timeout(const Duration(seconds: 20));
+        final apiReq =
+            await client.getUrl(apiUri).timeout(const Duration(seconds: 20));
         apiReq.followRedirects = true;
-        final apiRes = await apiReq.close().timeout(const Duration(seconds: 20));
+        final apiRes =
+            await apiReq.close().timeout(const Duration(seconds: 20));
         final apiBytes = await _readResponseBytes(apiRes);
         if (apiRes.statusCode == 200 &&
             apiBytes.length > 200 &&
@@ -139,7 +141,7 @@ class SpreadsheetParser {
         }
       } catch (_) {}
 
-      // 2. Fallback: ikuti redirect HTTP dari 1drv.ms sambil menyimpan cookie
+      // 2. Fallback: ikuti redirect HTTP dari 1drv.ms dengan cookie
       var currentUri = Uri.parse(cleanUrl);
       if (currentUri.host.contains('onedrive.live.com') &&
           !currentUri.queryParameters.containsKey('download')) {
@@ -150,8 +152,9 @@ class SpreadsheetParser {
 
       final cookies = <Cookie>[];
       for (int hop = 0; hop < 8; hop++) {
-        final req =
-            await client.getUrl(currentUri).timeout(const Duration(seconds: 20));
+        final req = await client
+            .getUrl(currentUri)
+            .timeout(const Duration(seconds: 20));
         req.followRedirects = false;
         if (cookies.isNotEmpty) {
           req.cookies.addAll(cookies);
@@ -192,7 +195,8 @@ class SpreadsheetParser {
     if (bytes.length < 20) return false;
     if (bytes[0] == 0x50 && bytes[1] == 0x4B) return false;
     final sample = bytes.sublist(0, bytes.length > 300 ? 300 : bytes.length);
-    final head = utf8.decode(sample, allowMalformed: true).trimLeft().toLowerCase();
+    final head =
+        utf8.decode(sample, allowMalformed: true).trimLeft().toLowerCase();
     final lt = String.fromCharCode(60);
     return head.startsWith('$lt!doctype') ||
         head.startsWith('${lt}html') ||
@@ -200,19 +204,19 @@ class SpreadsheetParser {
   }
 
   // ==========================================================================
-  // BACA FILE .XLSX / .CSV DI BACKGROUND ISOLATE (ANTI-MACET)
+  // BACA FILE .XLSX / .CSV
   // ==========================================================================
-  static Future<dynamic> parseSpreadsheetBytes(
+  static dynamic parseSpreadsheetBytes(
     Uint8List bytes, [
     String fileName = 'data.xlsx',
-  ]) async {
+  ]) {
     if (bytes.isEmpty) {
       throw Exception('File kosong (0 byte).');
     }
-    return Isolate.run(() => _decodeBytesSync(bytes, fileName));
+    return _decodeBytesSync(bytes, fileName);
   }
 
-  static Map<String, List<List<String>>> _decodeBytesSync(
+  static dynamic _decodeBytesSync(
     Uint8List bytes,
     String fileName,
   ) {
@@ -226,7 +230,7 @@ class SpreadsheetParser {
 
     final text = utf8.decode(bytes, allowMalformed: true);
     final lines = const LineSplitter().convert(text);
-    final rows = <List<String>>[];
+    final List<dynamic> rows = [];
     final sep = text.contains('\t')
         ? '\t'
         : (text.contains(';') ? ';' : ',');
@@ -235,10 +239,13 @@ class SpreadsheetParser {
       rows.add(line.split(sep).map((c) => c.trim()).toList());
     }
     final cleanName = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
-    return {cleanName.isEmpty ? 'Sheet1' : cleanName: rows};
+    final Map<String, dynamic> csvResult = {
+      cleanName.isEmpty ? 'Sheet1' : cleanName: rows.cast<List<String>>(),
+    };
+    return csvResult.cast<String, List<List<String>>>();
   }
 
-  static Map<String, List<List<String>>> _decodeXlsxZip(Uint8List bytes) {
+  static dynamic _decodeXlsxZip(Uint8List bytes) {
     final lt = String.fromCharCode(60);
     final gt = String.fromCharCode(62);
 
@@ -297,7 +304,8 @@ class SpreadsheetParser {
       }
     }
 
-    final sheetEntries = <MapEntry<String, String>>[];
+    final sheetNames = <String>[];
+    final sheetPaths = <String>[];
     final wbFile = fileMap['xl/workbook.xml'];
     if (wbFile != null) {
       final wbXml =
@@ -315,45 +323,47 @@ class SpreadsheetParser {
         final rId = _attr(tag, 'r:id');
         final path = relTargets[rId] ?? '';
         if (name.isNotEmpty && path.isNotEmpty && fileMap.containsKey(path)) {
-          sheetEntries.add(MapEntry(name, path));
+          sheetNames.add(name);
+          sheetPaths.add(path);
         }
         pos = e + 1;
       }
     }
 
-    if (sheetEntries.isEmpty) {
+    if (sheetNames.isEmpty) {
       final wsPaths = fileMap.keys
           .where((k) => k.startsWith('xl/worksheets/sheet') && k.endsWith('.xml'))
           .toList()
         ..sort();
       for (int i = 0; i < wsPaths.length; i++) {
-        sheetEntries.add(MapEntry('Sheet${i + 1}', wsPaths[i]));
+        sheetNames.add('Sheet${i + 1}');
+        sheetPaths.add(wsPaths[i]);
       }
     }
 
     // 3. Parse setiap worksheet
-    final result = <String, List<List<String>>>{};
-    for (final entry in sheetEntries) {
-      final wsFile = fileMap[entry.value];
+    final Map<String, dynamic> result = {};
+    for (int i = 0; i < sheetNames.length; i++) {
+      final wsFile = fileMap[sheetPaths[i]];
       if (wsFile == null) continue;
       final wsXml =
           utf8.decode(wsFile.content as List<int>, allowMalformed: true);
-      result[entry.key] = _parseWorksheetXml(wsXml, sharedStrings, lt, gt);
+      result[sheetNames[i]] = _parseWorksheetXml(wsXml, sharedStrings, lt, gt);
     }
 
     if (result.isEmpty) {
       throw Exception('Tidak ada sheet yang terbaca di dalam file .xlsx.');
     }
-    return result;
+    return result.cast<String, List<List<String>>>();
   }
 
-  static List<List<String>> _parseWorksheetXml(
+  static dynamic _parseWorksheetXml(
     String xml,
     List<String> sharedStrings,
     String lt,
     String gt,
   ) {
-    final rows = <List<String>>[];
+    final List<dynamic> rows = [];
     final rowOpen = '${lt}row';
     final rowClose = '$lt/row$gt';
     final cellOpen = '${lt}c';
@@ -458,7 +468,7 @@ class SpreadsheetParser {
       rows.add(rowList);
     }
 
-    return rows;
+    return rows.cast<List<String>>();
   }
 
   static String _extractTextNodes(String xml, String lt, String gt) {
@@ -525,8 +535,7 @@ class SpreadsheetParser {
   // ==========================================================================
   // EKSTRAK TABEL KHUSUS "BELUM TUNTAS"
   // ==========================================================================
-  static ParsedBelumTuntasTable? tryExtractBelumTuntasTable(
-      Map<String, List<List<String>>> sheetsMap) {
+  static ParsedBelumTuntasTable? tryExtractBelumTuntasTable(dynamic sheetsMap) {
     try {
       return extractBelumTuntasTable(sheetsMap);
     } catch (_) {
@@ -534,11 +543,12 @@ class SpreadsheetParser {
     }
   }
 
-  static ParsedBelumTuntasTable extractBelumTuntasTable(
-      Map<String, List<List<String>>> sheetsMap) {
+  static ParsedBelumTuntasTable extractBelumTuntasTable(dynamic sheetsMap) {
+    final map = sheetsMap as Map<String, dynamic>;
     final extraPhones = <String, List<String>>{};
-    for (final entry in sheetsMap.entries) {
-      final rows = entry.value;
+
+    for (final entry in map.entries) {
+      final rows = entry.value as List<List<String>>;
       if (rows.length < 2) continue;
       final headLower = rows.first.map((e) => e.toLowerCase().trim()).toList();
       final idxNo = headLower.indexWhere((h) =>
@@ -561,9 +571,9 @@ class SpreadsheetParser {
       }
     }
 
-    for (final entry in sheetsMap.entries) {
+    for (final entry in map.entries) {
       final sheetName = entry.key;
-      final rows = entry.value;
+      final rows = entry.value as List<List<String>>;
       if (rows.isEmpty) continue;
 
       int markerRow = -1;
@@ -596,7 +606,7 @@ class SpreadsheetParser {
 
       if (headerRow >= rows.length) continue;
       final headers = rows[headerRow].map((h) => h.trim()).toList();
-      final dataRows = <List<String>>[];
+      final List<dynamic> dataRows = [];
 
       for (int r = headerRow + 1; r < rows.length; r++) {
         final row = rows[r];
@@ -618,14 +628,14 @@ class SpreadsheetParser {
         return ParsedBelumTuntasTable(
           sourceSheet: sheetName,
           headers: headers,
-          rows: dataRows,
+          rows: dataRows.cast<List<String>>(),
           extraPhoneMap: extraPhones,
         );
       }
     }
 
     throw Exception(
-      'Tabel "BELUM TUNTAS" tidak ditemukan di sheet mana pun (${sheetsMap.keys.join(", ")}).',
+      'Tabel "BELUM TUNTAS" tidak ditemukan di sheet mana pun (${map.keys.join(", ")}).',
     );
   }
 }
@@ -634,15 +644,15 @@ class SpreadsheetParser {
 // EXPORTER BACKUP .XLSX UNTUK TABEL BELUM TUNTAS
 // ============================================================================
 class BelumTuntasExcelExporter {
-  static Uint8List buildBackupXlsx(
-    List<BelumTuntasItem> items, [
-    List<String>? customHeaders,
-  ]) {
+  static Uint8List buildBackupXlsx({
+    required List<BelumTuntasItem> items,
+    List<String>? headers,
+  }) {
     final lt = String.fromCharCode(60);
     final gt = String.fromCharCode(62);
 
-    final headers = (customHeaders != null && customHeaders.isNotEmpty)
-        ? customHeaders
+    final cols = (headers != null && headers.isNotEmpty)
+        ? headers
         : (items.isNotEmpty && items.first.rawHeaders.isNotEmpty)
             ? items.first.rawHeaders
             : <String>[
@@ -658,13 +668,13 @@ class BelumTuntasExcelExporter {
                 'No HP',
               ];
 
-    final allRows = <List<String>>[
+    final List<dynamic> allRows = [
       <String>['BELUM TUNTAS'],
-      headers,
+      cols,
     ];
 
     for (final item in items) {
-      if (item.rawValues.isNotEmpty && item.rawValues.length >= headers.length) {
+      if (item.rawValues.isNotEmpty && item.rawValues.length >= cols.length) {
         allRows.add(item.rawValues);
       } else {
         allRows.add(<String>[
@@ -683,7 +693,8 @@ class BelumTuntasExcelExporter {
     }
 
     final sheetBuf = StringBuffer();
-    sheetBuf.write('$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt');
+    sheetBuf
+        .write('$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt');
     sheetBuf.write(
         '${lt}worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"$gt');
     sheetBuf.write('${lt}sheetData$gt');
@@ -691,7 +702,7 @@ class BelumTuntasExcelExporter {
     for (int r = 0; r < allRows.length; r++) {
       final rowNum = r + 1;
       sheetBuf.write('${lt}row r="$rowNum"$gt');
-      final row = allRows[r];
+      final row = allRows[r] as List<String>;
       for (int c = 0; c < row.length; c++) {
         final colRef = '${_colIndexToLetters(c)}$rowNum';
         final rawVal = row[c];
@@ -699,8 +710,8 @@ class BelumTuntasExcelExporter {
         if (asNum != null &&
             !rawVal.startsWith('0') &&
             rawVal.trim().isNotEmpty) {
-          sheetBuf.write(
-              '${lt}c r="$colRef"$gt${lt}v$gt$rawVal$lt/v$gt$lt/c$gt');
+          sheetBuf
+              .write('${lt}c r="$colRef"$gt${lt}v$gt$rawVal$lt/v$gt$lt/c$gt');
         } else {
           final escaped = _escapeXml(rawVal);
           sheetBuf.write(
@@ -711,7 +722,8 @@ class BelumTuntasExcelExporter {
     }
     sheetBuf.write('$lt/sheetData$gt$lt/worksheet$gt');
 
-    final contentTypes = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+    final contentTypes =
+        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
         '${lt}Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"$gt'
         '${lt}Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/$gt'
         '${lt}Default Extension="xml" ContentType="application/xml"/$gt'
@@ -719,17 +731,20 @@ class BelumTuntasExcelExporter {
         '${lt}Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/$gt'
         '$lt/Types$gt';
 
-    final rootRels = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+    final rootRels =
+        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
         '${lt}Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"$gt'
         '${lt}Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/$gt'
         '$lt/Relationships$gt';
 
-    final workbookXml = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+    final workbookXml =
+        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
         '${lt}workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"$gt'
         '${lt}sheets$gt${lt}sheet name="BELUM TUNTAS" sheetId="1" r:id="rId1"/$gt$lt/sheets$gt'
         '$lt/workbook$gt';
 
-    final wbRels = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+    final wbRels =
+        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
         '${lt}Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"$gt'
         '${lt}Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/$gt'
         '$lt/Relationships$gt';
