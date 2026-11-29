@@ -1,25 +1,9 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
-import 'package:http/http.dart' as http;
-
-const String kDefaultOneDriveUrl =
-    '';
-
-class ParsedBelumTuntasTable {
-  final String sourceSheet;
-  final List<String> headers;
-  final List<List<String>> rows;
-  final dynamic extraPhoneMap;
-
-  ParsedBelumTuntasTable({
-    required this.sourceSheet,
-    required this.headers,
-    required this.rows,
-    required this.extraPhoneMap,
-  });
-}
+import '../models/billing_models.dart';
 
 class SpreadsheetParser {
   static bool isTruthy(String val) {
@@ -61,14 +45,13 @@ class SpreadsheetParser {
     final s = raw.trim();
     if (s.isEmpty || s == '-') return null;
 
-    // Excel serial number
     final serial = double.tryParse(s);
     if (serial != null && serial > 20000 && serial < 90000) {
       return DateTime(1899, 12, 30).add(Duration(days: serial.floor()));
     }
 
-    // ISO yyyy-MM-dd
-    final isoMatch = RegExp(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})').firstMatch(s);
+    final isoMatch =
+        RegExp(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})').firstMatch(s);
     if (isoMatch != null) {
       final y = int.parse(isoMatch.group(1)!);
       final m = int.parse(isoMatch.group(2)!);
@@ -76,7 +59,6 @@ class SpreadsheetParser {
       return DateTime(y, m, d);
     }
 
-    // dd/MM/yyyy atau dd-MM-yyyy
     final dmyMatch =
         RegExp(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})').firstMatch(s);
     if (dmyMatch != null) {
@@ -116,7 +98,7 @@ class SpreadsheetParser {
   }
 
   // ==========================================================================
-  // UNDUH FILE DARI ONEDRIVE (1drv.ms / onedrive.live.com)
+  // UNDUH FILE EXCEL DARI ONEDRIVE (TANPA PAKET HTTP EKSTERNAL)
   // ==========================================================================
   static String _toOneDriveShareApiUrl(String shareUrl) {
     final trimmed = shareUrl.trim();
@@ -124,28 +106,40 @@ class SpreadsheetParser {
     return 'https://api.onedrive.com/v1.0/shares/u!$b64/root/content';
   }
 
-  static Future<Uint8List> downloadOneDriveBytes(String url) async {
+  static Future<Uint8List> _readResponseBytes(HttpClientResponse res) async {
+    final chunks = await res
+        .fold<List<int>>(<int>[], (prev, element) => prev..addAll(element))
+        .timeout(const Duration(seconds: 25));
+    return Uint8List.fromList(chunks);
+  }
+
+  static Future<Uint8List> downloadExcelFromOneDrive(String url) async {
     final cleanUrl = url.trim();
     if (cleanUrl.isEmpty) {
-      throw Exception('Link OneDrive masih kosong.');
+      throw Exception('Link OneDrive masih kosong. Ketuk tombol "OneDrive" untuk mengisi link.');
     }
 
-    final client = http.Client();
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 20);
+    client.userAgent =
+        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36';
+
     try {
-      // 1. Coba jalur langsung Microsoft Shares API (cepat & tanpa halaman HTML)
+      // 1. Coba Microsoft Shares API terlebih dahulu
       try {
         final apiUri = Uri.parse(_toOneDriveShareApiUrl(cleanUrl));
-        final apiRes = await client
-            .get(apiUri, headers: {'User-Agent': 'Mozilla/5.0'})
-            .timeout(const Duration(seconds: 20));
+        final apiReq = await client.getUrl(apiUri).timeout(const Duration(seconds: 20));
+        apiReq.followRedirects = true;
+        final apiRes = await apiReq.close().timeout(const Duration(seconds: 20));
+        final apiBytes = await _readResponseBytes(apiRes);
         if (apiRes.statusCode == 200 &&
-            apiRes.bodyBytes.length > 200 &&
-            !_looksLikeHtml(apiRes.bodyBytes)) {
-          return apiRes.bodyBytes;
+            apiBytes.length > 200 &&
+            !_looksLikeHtml(apiBytes)) {
+          return apiBytes;
         }
       } catch (_) {}
 
-      // 2. Fallback: ikuti redirect HTTP dari 1drv.ms dengan cookie
+      // 2. Fallback: ikuti redirect HTTP dari 1drv.ms sambil menyimpan cookie
       var currentUri = Uri.parse(cleanUrl);
       if (currentUri.host.contains('onedrive.live.com') &&
           !currentUri.queryParameters.containsKey('download')) {
@@ -154,47 +148,35 @@ class SpreadsheetParser {
         currentUri = currentUri.replace(queryParameters: qp);
       }
 
-      final cookies = <String, String>{};
+      final cookies = <Cookie>[];
       for (int hop = 0; hop < 8; hop++) {
-        final req = http.Request('GET', currentUri);
+        final req =
+            await client.getUrl(currentUri).timeout(const Duration(seconds: 20));
         req.followRedirects = false;
-        req.headers['User-Agent'] =
-            'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36';
         if (cookies.isNotEmpty) {
-          req.headers['Cookie'] =
-              cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+          req.cookies.addAll(cookies);
         }
 
-        final streamed =
-            await client.send(req).timeout(const Duration(seconds: 20));
-        final setCookie = streamed.headers['set-cookie'];
-        if (setCookie != null) {
-          for (final part in setCookie.split(',')) {
-            final kv = part.split(';').first.trim();
-            final eq = kv.indexOf('=');
-            if (eq > 0) {
-              cookies[kv.substring(0, eq).trim()] = kv.substring(eq + 1).trim();
-            }
-          }
+        final res = await req.close().timeout(const Duration(seconds: 20));
+        if (res.cookies.isNotEmpty) {
+          cookies.addAll(res.cookies);
         }
 
-        final status = streamed.statusCode;
-        final loc = streamed.headers['location'];
+        final status = res.statusCode;
+        final loc = res.headers.value(HttpHeaders.locationHeader);
         if (status >= 300 && status < 400 && loc != null && loc.isNotEmpty) {
-          await streamed.stream.drain();
+          await res.drain<void>();
           currentUri = currentUri.resolve(loc);
           continue;
         }
 
-        final bytes = await streamed.stream
-            .toBytes()
-            .timeout(const Duration(seconds: 25));
+        final bytes = await _readResponseBytes(res);
         if (status != 200) {
           throw Exception('Server OneDrive merespons HTTP $status.');
         }
         if (_looksLikeHtml(bytes)) {
           throw Exception(
-            'OneDrive mengembalikan halaman web, bukan file Excel. Pastikan link berbagi diatur ke "Anyone with the link can view".',
+            'OneDrive mengembalikan halaman web, bukan file Excel. Pastikan izin link diatur ke "Anyone with the link can view".',
           );
         }
         return bytes;
@@ -202,41 +184,28 @@ class SpreadsheetParser {
 
       throw Exception('Terlalu banyak pengalihan (redirect) dari OneDrive.');
     } finally {
-      client.close();
+      client.close(force: true);
     }
   }
 
   static bool _looksLikeHtml(Uint8List bytes) {
     if (bytes.length < 20) return false;
-    if (bytes[0] == 0x50 && bytes[1] == 0x4B) return false; // ZIP / .xlsx
-    final head = utf8
-        .decode(bytes.sublist(0, bytes.length > 300 ? 300 : bytes.length),
-            allowMalformed: true)
-        .trimLeft()
-        .toLowerCase();
-    return head.startsWith('<!doctype') ||
-        head.startsWith('<html') ||
-        head.contains('<head');
-  }
-
-  static Future>>> downloadAndParseOneDrive(
-      String url) async {
-    final bytes = await downloadOneDriveBytes(url);
-    return parseSpreadsheetBytes(bytes, fileName: 'onedrive.xlsx');
-  }
-
-  static Future>>> downloadFromOneDrive(
-      String url) async {
-    return downloadAndParseOneDrive(url);
+    if (bytes[0] == 0x50 && bytes[1] == 0x4B) return false;
+    final sample = bytes.sublist(0, bytes.length > 300 ? 300 : bytes.length);
+    final head = utf8.decode(sample, allowMalformed: true).trimLeft().toLowerCase();
+    final lt = String.fromCharCode(60);
+    return head.startsWith('$lt!doctype') ||
+        head.startsWith('${lt}html') ||
+        head.contains('${lt}head');
   }
 
   // ==========================================================================
-  // BACA FILE .XLSX / .CSV / .XLS DI BACKGROUND ISOLATE (ANTI-MACET)
+  // BACA FILE .XLSX / .CSV DI BACKGROUND ISOLATE (ANTI-MACET)
   // ==========================================================================
-  static Future>>> parseSpreadsheetBytes(
-    Uint8List bytes, {
+  static Future<dynamic> parseSpreadsheetBytes(
+    Uint8List bytes, [
     String fileName = 'data.xlsx',
-  }) async {
+  ]) async {
     if (bytes.isEmpty) {
       throw Exception('File kosong (0 byte).');
     }
@@ -247,7 +216,6 @@ class SpreadsheetParser {
     Uint8List bytes,
     String fileName,
   ) {
-    // Cek signature ZIP (PK\x03\x04) untuk .xlsx
     if (bytes.length >= 4 &&
         bytes[0] == 0x50 &&
         bytes[1] == 0x4B &&
@@ -256,7 +224,6 @@ class SpreadsheetParser {
       return _decodeXlsxZip(bytes);
     }
 
-    // Fallback CSV / TSV / teks
     final text = utf8.decode(bytes, allowMalformed: true);
     final lines = const LineSplitter().convert(text);
     final rows = <List<String>>[];
@@ -272,7 +239,7 @@ class SpreadsheetParser {
   }
 
   static Map<String, List<List<String>>> _decodeXlsxZip(Uint8List bytes) {
-    final lt = String.fromCharCode(60); // aman dari pemotongan clipboard
+    final lt = String.fromCharCode(60);
     final gt = String.fromCharCode(62);
 
     final archive = ZipDecoder().decodeBytes(bytes);
@@ -283,7 +250,7 @@ class SpreadsheetParser {
       }
     }
 
-    // 1. Baca sharedStrings.xml
+    // 1. sharedStrings.xml
     final sharedStrings = <String>[];
     final ssFile = fileMap['xl/sharedStrings.xml'];
     if (ssFile != null) {
@@ -304,7 +271,7 @@ class SpreadsheetParser {
       }
     }
 
-    // 2. Petakan nama sheet dari workbook.xml & rels
+    // 2. workbook.xml & rels
     final relTargets = <String, String>{};
     final relsFile = fileMap['xl/_rels/workbook.xml.rels'];
     if (relsFile != null) {
@@ -404,7 +371,6 @@ class SpreadsheetParser {
       final rTagEnd = xml.indexOf(gt, rStart);
       if (rTagEnd == -1) break;
 
-      // Lewati self-closing <row .../>
       if (xml[rTagEnd - 1] == '/') {
         pos = rTagEnd + 1;
         continue;
@@ -482,7 +448,7 @@ class SpreadsheetParser {
 
       if (maxCol == -1) {
         emptyStreak++;
-        if (emptyStreak > 40) break; // hentikan scan baris kosong panjang di bawah
+        if (emptyStreak > 40) break;
         continue;
       }
 
@@ -570,14 +536,16 @@ class SpreadsheetParser {
 
   static ParsedBelumTuntasTable extractBelumTuntasTable(
       Map<String, List<List<String>>> sheetsMap) {
-    // Kumpulkan peta nomor HP dari sheet Pengirim jika tersedia
     final extraPhones = <String, List<String>>{};
     for (final entry in sheetsMap.entries) {
       final rows = entry.value;
       if (rows.length < 2) continue;
       final headLower = rows.first.map((e) => e.toLowerCase().trim()).toList();
       final idxNo = headLower.indexWhere((h) =>
-          h.contains('pengirim') || h.contains('nomor') || h == 'hp' || h == 'no hp');
+          h.contains('pengirim') ||
+          h.contains('nomor') ||
+          h == 'hp' ||
+          h == 'no hp');
       final idxKd = headLower.indexWhere(
           (h) => h.contains('kode') || h == 'id' || h.contains('id rs'));
       if (idxNo >= 0 && idxKd >= 0) {
@@ -659,5 +627,146 @@ class SpreadsheetParser {
     throw Exception(
       'Tabel "BELUM TUNTAS" tidak ditemukan di sheet mana pun (${sheetsMap.keys.join(", ")}).',
     );
+  }
+}
+
+// ============================================================================
+// EXPORTER BACKUP .XLSX UNTUK TABEL BELUM TUNTAS
+// ============================================================================
+class BelumTuntasExcelExporter {
+  static Uint8List buildBackupXlsx(
+    List<BelumTuntasItem> items, [
+    List<String>? customHeaders,
+  ]) {
+    final lt = String.fromCharCode(60);
+    final gt = String.fromCharCode(62);
+
+    final headers = (customHeaders != null && customHeaders.isNotEmpty)
+        ? customHeaders
+        : (items.isNotEmpty && items.first.rawHeaders.isNotEmpty)
+            ? items.first.rawHeaders
+            : <String>[
+                'ID',
+                'Nama Toko',
+                'Upline',
+                'Penjab',
+                'Jadwal',
+                'Keterangan',
+                'Aktivitas',
+                'Saldo',
+                'Tagihan',
+                'No HP',
+              ];
+
+    final allRows = <List<String>>[
+      <String>['BELUM TUNTAS'],
+      headers,
+    ];
+
+    for (final item in items) {
+      if (item.rawValues.isNotEmpty && item.rawValues.length >= headers.length) {
+        allRows.add(item.rawValues);
+      } else {
+        allRows.add(<String>[
+          item.kode,
+          item.nama,
+          item.kodeUpline,
+          item.namaPemilik,
+          item.jadwal,
+          item.keterangan,
+          item.tglAktivitas,
+          item.saldo.toString(),
+          item.tagihan.toString(),
+          item.phones.join(', '),
+        ]);
+      }
+    }
+
+    final sheetBuf = StringBuffer();
+    sheetBuf.write('$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt');
+    sheetBuf.write(
+        '${lt}worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"$gt');
+    sheetBuf.write('${lt}sheetData$gt');
+
+    for (int r = 0; r < allRows.length; r++) {
+      final rowNum = r + 1;
+      sheetBuf.write('${lt}row r="$rowNum"$gt');
+      final row = allRows[r];
+      for (int c = 0; c < row.length; c++) {
+        final colRef = '${_colIndexToLetters(c)}$rowNum';
+        final rawVal = row[c];
+        final asNum = num.tryParse(rawVal);
+        if (asNum != null &&
+            !rawVal.startsWith('0') &&
+            rawVal.trim().isNotEmpty) {
+          sheetBuf.write(
+              '${lt}c r="$colRef"$gt${lt}v$gt$rawVal$lt/v$gt$lt/c$gt');
+        } else {
+          final escaped = _escapeXml(rawVal);
+          sheetBuf.write(
+              '${lt}c r="$colRef" t="inlineStr"$gt${lt}is$gt${lt}t$gt$escaped$lt/t$gt$lt/is$gt$lt/c$gt');
+        }
+      }
+      sheetBuf.write('$lt/row$gt');
+    }
+    sheetBuf.write('$lt/sheetData$gt$lt/worksheet$gt');
+
+    final contentTypes = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+        '${lt}Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"$gt'
+        '${lt}Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/$gt'
+        '${lt}Default Extension="xml" ContentType="application/xml"/$gt'
+        '${lt}Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/$gt'
+        '${lt}Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/$gt'
+        '$lt/Types$gt';
+
+    final rootRels = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+        '${lt}Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"$gt'
+        '${lt}Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/$gt'
+        '$lt/Relationships$gt';
+
+    final workbookXml = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+        '${lt}workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"$gt'
+        '${lt}sheets$gt${lt}sheet name="BELUM TUNTAS" sheetId="1" r:id="rId1"/$gt$lt/sheets$gt'
+        '$lt/workbook$gt';
+
+    final wbRels = '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
+        '${lt}Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"$gt'
+        '${lt}Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/$gt'
+        '$lt/Relationships$gt';
+
+    final archive = Archive();
+    _addUtf8File(archive, '[Content_Types].xml', contentTypes);
+    _addUtf8File(archive, '_rels/.rels', rootRels);
+    _addUtf8File(archive, 'xl/workbook.xml', workbookXml);
+    _addUtf8File(archive, 'xl/_rels/workbook.xml.rels', wbRels);
+    _addUtf8File(archive, 'xl/worksheets/sheet1.xml', sheetBuf.toString());
+
+    final encoded = ZipEncoder().encode(archive);
+    return Uint8List.fromList(encoded ?? <int>[]);
+  }
+
+  static void _addUtf8File(Archive archive, String path, String content) {
+    final bytes = utf8.encode(content);
+    archive.addFile(ArchiveFile(path, bytes.length, bytes));
+  }
+
+  static String _colIndexToLetters(int index) {
+    var n = index + 1;
+    var s = '';
+    while (n > 0) {
+      final rem = (n - 1) % 26;
+      s = String.fromCharCode(65 + rem) + s;
+      n = (n - 1) ~/ 26;
+    }
+    return s;
+  }
+
+  static String _escapeXml(String s) {
+    return s
+        .replaceAll('&', '&amp;')
+        .replaceAll(String.fromCharCode(60), '&lt;')
+        .replaceAll(String.fromCharCode(62), '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;');
   }
 }
