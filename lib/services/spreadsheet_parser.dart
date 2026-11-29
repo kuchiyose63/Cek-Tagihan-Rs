@@ -5,22 +5,6 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import '../models/billing_models.dart';
 
-const String kDefaultOneDriveUrl = '';
-
-class ParsedBelumTuntasTable {
-  final List<String> headers;
-  final List<List<String>> rows;
-  final String sourceSheet;
-  final Map<String, List<String>> extraPhoneMap;
-
-  const ParsedBelumTuntasTable({
-    required this.headers,
-    required this.rows,
-    required this.sourceSheet,
-    this.extraPhoneMap = const {},
-  });
-}
-
 class SpreadsheetParser {
   // ==========================================================================
   // UNDUH FILE .XLSX DARI LINK BERBAGI ONEDRIVE (DENGAN TIMEOUT KETAT)
@@ -28,7 +12,8 @@ class SpreadsheetParser {
   static Future<Uint8List> downloadExcelFromOneDrive(String shareUrl) async {
     final cleanUrl = shareUrl.trim();
     if (cleanUrl.isEmpty) {
-      throw Exception('Link OneDrive masih kosong. Silakan atur link terlebih dahulu.');
+      throw Exception(
+          'Link OneDrive masih kosong. Silakan atur link terlebih dahulu.');
     }
 
     final uri = Uri.tryParse(cleanUrl);
@@ -39,7 +24,8 @@ class SpreadsheetParser {
     final candidates = <Uri>[];
 
     // 1. OneDrive Consumer Shares API v1.0 (cocok untuk 1drv.ms & onedrive.live.com)
-    final base64Raw = base64Url.encode(utf8.encode(cleanUrl)).replaceAll('=', '');
+    final base64Raw =
+        base64Url.encode(utf8.encode(cleanUrl)).replaceAll('=', '');
     candidates.add(
       Uri.parse('https://api.onedrive.com/v1.0/shares/u!$base64Raw/root/content'),
     );
@@ -104,7 +90,6 @@ class SpreadsheetParser {
     final str = uri.toString();
 
     if (host.contains('sharepoint.com')) {
-      // Format SharePoint / OneDrive Personal baru: /:x:/g/personal/.../TOKEN
       final segments = List<String>.from(uri.pathSegments);
       if (segments.length >= 5 &&
           segments[0].startsWith(':') &&
@@ -142,14 +127,12 @@ class SpreadsheetParser {
   }
 
   static Future<Uri?> _resolveRedirectUri(Uri startUri) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 8);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
       var current = startUri;
       for (int hop = 0; hop < 6; hop++) {
-        final req = await client
-            .getUrl(current)
-            .timeout(const Duration(seconds: 8));
+        final req =
+            await client.getUrl(current).timeout(const Duration(seconds: 8));
         req.followRedirects = false;
         req.headers.set(
           HttpHeaders.userAgentHeader,
@@ -187,9 +170,8 @@ class SpreadsheetParser {
       final cookies = <Cookie>[];
 
       for (int hop = 0; hop < 7; hop++) {
-        final req = await client
-            .getUrl(current)
-            .timeout(const Duration(seconds: 12));
+        final req =
+            await client.getUrl(current).timeout(const Duration(seconds: 12));
         req.followRedirects = false;
         req.headers.set(
           HttpHeaders.userAgentHeader,
@@ -224,8 +206,7 @@ class SpreadsheetParser {
         }
 
         final builder = BytesBuilder(copy: false);
-        await for (final chunk
-            in res.timeout(const Duration(seconds: 12))) {
+        await for (final chunk in res.timeout(const Duration(seconds: 12))) {
           builder.add(chunk);
           if (builder.length > 35 * 1024 * 1024) {
             throw Exception('Ukuran file terlalu besar (lebih dari 35 MB).');
@@ -233,7 +214,8 @@ class SpreadsheetParser {
         }
         return builder.takeBytes();
       }
-      throw Exception('Terlalu banyak pengalihan (redirect) pada link OneDrive.');
+      throw Exception(
+          'Terlalu banyak pengalihan (redirect) pada link OneDrive.');
     } finally {
       client.close(force: true);
     }
@@ -672,7 +654,6 @@ class SpreadsheetParser {
     }
     s = s.replaceAll(RegExp(r'rp', caseSensitive: false), '').trim();
 
-    // Tangani format desimal titik/koma
     if (RegExp(r'^-?\d+\.\d{1,2}$').hasMatch(s)) {
       final d = double.tryParse(s);
       if (d != null) return d.round();
@@ -688,7 +669,6 @@ class SpreadsheetParser {
     final s = raw.trim();
     if (s.isEmpty) return null;
 
-    // Excel serial date (contoh: 46353.5412)
     final serial = double.tryParse(s);
     if (serial != null && serial > 30000 && serial < 70000) {
       final days = serial.floor();
@@ -698,7 +678,6 @@ class SpreadsheetParser {
       return base.add(Duration(seconds: seconds));
     }
 
-    // Format dd/MM/yyyy atau dd-MM-yyyy
     final m = RegExp(
       r'(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})(?:\s+(\d{1,2})[:.](\d{1,2}))?',
     ).firstMatch(s);
