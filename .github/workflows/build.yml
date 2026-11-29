@@ -1,6 +1,8 @@
-name: Build APK Cek Tagihan RS
+name: Build APK Cek Tagihan Rs
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -8,62 +10,65 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Kode Repo
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Flutter SDK
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          cache: true
 
-      - name: Bersihkan Nama File & Siapkan Android
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Generate Kerangka Android
+        run: flutter create --platforms=android .
+
+      - name: Tambah Izin Internet & Nama Aplikasi ke AndroidManifest
         run: |
           python3 -c '
-          import os, shutil
-
-          os.makedirs("_clean_lib/services", exist_ok=True)
-          for root, dirs, files in os.walk("."):
-              if ".git" in root or "_clean_lib" in root:
-                  continue
-              for f in files:
-                  src = os.path.join(root, f)
-                  clean_name = f.strip()
-                  if clean_name == "pubspec.yaml" and src != "./pubspec.yaml":
-                      shutil.copyfile(src, "./pubspec.yaml")
-                      os.remove(src)
-                  elif clean_name == "main.dart":
-                      shutil.copyfile(src, "_clean_lib/main.dart")
-                  elif clean_name == "rs_billing_engine.dart":
-                      shutil.copyfile(src, "_clean_lib/services/rs_billing_engine.dart")
-
-          for item in os.listdir("."):
-              if item.startswith("lib") and os.path.isdir(item):
-                  shutil.rmtree(item)
-          os.rename("_clean_lib", "lib")
+          import re
+          path = "android/app/src/main/AndroidManifest.xml"
+          content = open(path, encoding="utf-8").read()
+          perms = "<uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n    "
+          if "android.permission.INTERNET" not in content:
+              content = content.replace("<application", perms + "<application", 1)
+          content = re.sub(r"android:label=\"[^\"]*\"", "android:label=\"Cek Tagihan Rs\"", content, count=1)
+          open(path, "w", encoding="utf-8").write(content)
           '
 
-          flutter create --org com.newlabelstore --project-name billingrs --platforms android /tmp/template_app
-          rm -rf android
-          cp -r /tmp/template_app/android ./android
-
-          sed -i 's/android:label="[^"]*"/android:label="Cek Tagihan RS"/g' android/app/src/main/AndroidManifest.xml
-
-      - name: Unduh Dependensi & Patch SDK 36
+      - name: Sesuaikan compileSdk ke 36
         run: |
-          flutter pub get
-          find /home/runner/.pub-cache -name "build.gradle*" -exec sed -i 's/compileSdkVersion 34/compileSdkVersion 36/g; s/compileSdk = 34/compileSdk = 36/g; s/compileSdkVersion 35/compileSdkVersion 36/g; s/compileSdk = 35/compileSdk = 36/g' {} +
+          python3 -c '
+          import glob, os, re
+          targets = [
+              "android/app/build.gradle",
+              "android/app/build.gradle.kts",
+          ] + glob.glob(os.path.expanduser("~/.pub-cache/**/android/build.gradle*"), recursive=True)
+          for path in targets:
+              if os.path.isfile(path):
+                  txt = open(path, encoding="utf-8", errors="ignore").read()
+                  new_txt = re.sub(r"compileSdkVersion\s+\d+", "compileSdkVersion 36", txt)
+                  new_txt = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", new_txt)
+                  new_txt = re.sub(r"compileSdk\s*=\s*flutter\.compileSdkVersion", "compileSdk = 36", new_txt)
+                  new_txt = re.sub(r"compileSdkVersion\s+flutter\.compileSdkVersion", "compileSdkVersion 36", new_txt)
+                  if new_txt != txt:
+                      open(path, "w", encoding="utf-8").write(new_txt)
+                      print("Patched compileSdk 36:", path)
+          '
 
-      - name: Compile Release APK
+      - name: Build APK Release
         run: flutter build apk --release
 
-      - name: Upload File APK
+      - name: Upload APK Hasil Build
         uses: actions/upload-artifact@v4
         with:
-          name: Cek-Tagihan-RS-APK 1.0
+          name: Cek-Tagihan-Rs-Release
           path: build/app/outputs/flutter-apk/app-release.apk
