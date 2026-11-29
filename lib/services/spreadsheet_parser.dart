@@ -27,15 +27,20 @@ class SpreadsheetParser {
     try {
       final bytes = await _nativeChannel
           .invokeMethod<Uint8List>('downloadOneDrive', {'url': cleanUrl})
-          .timeout(const Duration(seconds: 25));
+          .timeout(const Duration(seconds: 14));
 
       if (bytes == null || bytes.isEmpty) {
         throw Exception('File yang diterima dari OneDrive kosong.');
       }
+      if (!_isZipXlsxBytes(bytes)) {
+        throw Exception(
+          'Respons OneDrive bukan file Excel (.xlsx). Pastikan link berizin "Siapa saja yang memiliki link dapat melihat".',
+        );
+      }
       return bytes;
     } on TimeoutException {
       throw Exception(
-        'Koneksi ke OneDrive habis waktu (25 detik). Periksa jaringan Anda atau gunakan "Impor Data Sekaligus".',
+        'Koneksi ke OneDrive habis waktu (14 detik). Coba ulangi atau gunakan "Impor Data Sekaligus".',
       );
     } on PlatformException catch (e) {
       throw Exception(e.message ?? 'Gagal mengunduh file Excel dari OneDrive.');
