@@ -3,61 +3,65 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'services/rs_billing_engine.dart';
+import 'models/billing_models.dart';
+import 'services/spreadsheet_parser.dart';
+import 'services/billing_database.dart';
+import 'services/rekap_exporter.dart';
 
 void main() {
-  runApp(const CekTagihanBelumTuntasApp());
+  runApp(const CekTagihanRsApp());
 }
 
-String formatRupiah(int amount) {
-  final isNeg = amount < 0;
-  final digits = amount.abs().toString();
-  final buffer = StringBuffer();
-  for (int i = 0; i < digits.length; i++) {
-    if (i > 0 && (digits.length - i) % 3 == 0) {
-      buffer.write('.');
-    }
-    buffer.write(digits[i]);
-  }
-  return '${isNeg ? "-Rp " : "Rp "}${buffer.toString()}';
-}
-
-class CekTagihanBelumTuntasApp extends StatelessWidget {
-  const CekTagihanBelumTuntasApp({super.key});
+class CekTagihanRsApp extends StatelessWidget {
+  const CekTagihanRsApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Cek Tagihan Belum Tuntas',
+      title: 'Cek Tagihan Rs',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
         useMaterial3: true,
       ),
-      home: const BelumTuntasHomeScreen(),
+      home: const MainBillingScreen(),
     );
   }
 }
 
-class BelumTuntasHomeScreen extends StatefulWidget {
-  const BelumTuntasHomeScreen({super.key});
+class MainBillingScreen extends StatefulWidget {
+  const MainBillingScreen({super.key});
 
   @override
-  State<BelumTuntasHomeScreen> createState() => _BelumTuntasHomeScreenState();
+  State<MainBillingScreen> createState() => _MainBillingScreenState();
 }
 
-class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
+class _MainBillingScreenState extends State<MainBillingScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
 
-  List<BelumTuntasItem> _allData = [];
-  List<BelumTuntasItem> _filteredData = [];
+  int _currentTab = 0; // 0: Belum Tuntas, 1: All RS, 2: Histori Depo, 3: Pengirim
+
+  List<BelumTuntasItem> _belumTuntasList = [];
+  List<BelumTuntasItem> _filteredBelumTuntas = [];
+
+  List<ResellerMaster> _allResellers = [];
+  List<ResellerMaster> _filteredResellers = [];
+
+  List<DepositMutation> _allDeposits = [];
+  List<DepositMutation> _filteredDeposits = [];
+
+  List<SenderPhoneItem> _allSenders = [];
+  List<SenderPhoneItem> _filteredSenders = [];
+
   List<String> _savedHeaders = [];
   String _oneDriveUrl = kDefaultOneDriveUrl;
+  int _rekapCount = 0;
 
   String? _selectedUpline;
-  bool _onlyHasNote = false;
-  bool _onlySuspended = false;
-  bool _onlyInRekap = false;
+  int _rsSubFilter = 0; // 0: Semua, 1: Tagihan (-), 2: Jatuh Tempo (>=7 Hr), 3: Catatan, 4: Suspend
+  bool _btOnlyHasNote = false;
+  bool _btOnlySuspended = false;
+  bool _btOnlyInRekap = false;
   bool _isLoading = true;
 
   @override
@@ -76,20 +80,32 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     setState(() => _isLoading = true);
     final results = await Future.wait([
       BillingDbHelper.instance.getAllBelumTuntasItems(),
+      BillingDbHelper.instance.getAllResellers(),
+      BillingDbHelper.instance.getAllDeposits(),
+      BillingDbHelper.instance.getAllSenders(),
       BillingDbHelper.instance.getSavedHeaders(),
       BillingDbHelper.instance.getOneDriveUrl(),
+      BillingDbHelper.instance.getAllRekapReportItems(),
     ]);
     if (!mounted) return;
-    final loadedItems = results[0] as List<BelumTuntasItem>;
+
+    final btItems = results[0] as List<BelumTuntasItem>;
+    final rsItems = results[1] as List<ResellerMaster>;
+
     if (_selectedUpline != null &&
-        !loadedItems
-            .any((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline)) {
+        !btItems.any((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline) &&
+        !rsItems.any((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline)) {
       _selectedUpline = null;
     }
+
     setState(() {
-      _allData = loadedItems;
-      _savedHeaders = results[1] as List<String>;
-      _oneDriveUrl = results[2] as String;
+      _belumTuntasList = btItems;
+      _allResellers = rsItems;
+      _allDeposits = results[2] as List<DepositMutation>;
+      _allSenders = results[3] as List<SenderPhoneItem>;
+      _savedHeaders = results[4] as List<String>;
+      _oneDriveUrl = results[5] as String;
+      _rekapCount = (results[6] as List<RekapReportItem>).length;
       _isLoading = false;
     });
     _applyFilter();
@@ -98,15 +114,15 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
   void _applyFilter() {
     final q = _searchCtrl.text.trim().toLowerCase();
     setState(() {
-      _filteredData = _allData.where((item) {
-        if (_selectedUpline != null) {
-          if (item.kodeUpline.trim().toUpperCase() != _selectedUpline) {
-            return false;
-          }
+      // 1. Filter Belum Tuntas
+      _filteredBelumTuntas = _belumTuntasList.where((item) {
+        if (_selectedUpline != null &&
+            item.kodeUpline.trim().toUpperCase() != _selectedUpline) {
+          return false;
         }
-        if (_onlyHasNote && item.latestNote == null) return false;
-        if (_onlySuspended && !item.isSuspend) return false;
-        if (_onlyInRekap && !item.isInRekap) return false;
+        if (_btOnlyHasNote && item.latestNote == null) return false;
+        if (_btOnlySuspended && !item.isSuspend) return false;
+        if (_btOnlyInRekap && !item.isInRekap) return false;
         if (q.isEmpty) return true;
 
         final noteMatch = item.latestNote != null &&
@@ -125,11 +141,53 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
             rawMatch ||
             noteMatch;
       }).toList();
+
+      // 2. Filter Data All RS
+      _filteredResellers = _allResellers.where((rs) {
+        if (_selectedUpline != null &&
+            rs.kodeUpline.trim().toUpperCase() != _selectedUpline) {
+          return false;
+        }
+        if (_rsSubFilter == 1 && rs.tagihan <= 0) return false;
+        if (_rsSubFilter == 2 && !rs.isOverdue7Days) return false;
+        if (_rsSubFilter == 3 && rs.latestNote == null) return false;
+        if (_rsSubFilter == 4 && !rs.isSuspend) return false;
+        if (q.isEmpty) return true;
+
+        final noteMatch = rs.latestNote != null &&
+            (rs.latestNote!.catatan.toLowerCase().contains(q) ||
+                rs.latestNote!.statusFollowup.toLowerCase().contains(q) ||
+                rs.latestNote!.janjiBayarDate.toLowerCase().contains(q));
+
+        return rs.kode.toLowerCase().contains(q) ||
+            rs.nama.toLowerCase().contains(q) ||
+            rs.kodeUpline.toLowerCase().contains(q) ||
+            rs.namaPemilik.toLowerCase().contains(q) ||
+            rs.phones.any((p) => p.contains(q)) ||
+            noteMatch;
+      }).toList();
+
+      // 3. Filter Histori Depo
+      _filteredDeposits = _allDeposits.where((d) {
+        if (q.isEmpty) return true;
+        return d.kodeRs.toLowerCase().contains(q) ||
+            d.namaRs.toLowerCase().contains(q) ||
+            d.tanggal.toLowerCase().contains(q) ||
+            d.keterangan.toLowerCase().contains(q);
+      }).toList();
+
+      // 4. Filter No. Pengirim
+      _filteredSenders = _allSenders.where((s) {
+        if (q.isEmpty) return true;
+        return s.kodeRs.toLowerCase().contains(q) ||
+            s.namaRs.toLowerCase().contains(q) ||
+            s.nomor.toLowerCase().contains(q);
+      }).toList();
     });
   }
 
   // ==========================================================================
-  // 1. SINKRONISASI LANGSUNG DARI ONEDRIVE
+  // 1. SYNC ONEDRIVE (KHUSUS TABEL BELUM TUNTAS)
   // ==========================================================================
   Future<void> _syncFromOneDrive({bool fromDrawer = false}) async {
     if (fromDrawer && Navigator.canPop(context)) {
@@ -157,10 +215,10 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
 
     try {
       final url = await BillingDbHelper.instance.getOneDriveUrl();
-      final bytes = await BillingDbHelper.downloadExcelFromOneDrive(url);
+      final bytes = await SpreadsheetParser.downloadExcelFromOneDrive(url);
       final parsedTables =
-          BillingDbHelper.parseSpreadsheetBytes(bytes, 'OneDrive.xlsx');
-      final msg = await BillingDbHelper.instance.importBelumTuntasWorkbook(
+          SpreadsheetParser.parseSpreadsheetBytes(bytes, 'OneDrive.xlsx');
+      final msg = await BillingDbHelper.instance.importBelumTuntasFromSheets(
         parsedTables,
         sourceLabel: 'OneDrive',
       );
@@ -172,11 +230,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
       if (mounted && Navigator.canPop(context)) {
         Navigator.pop(context);
       }
-      _showResultDialog(
-        'Sync OneDrive Gagal',
-        '$e',
-        false,
-      );
+      _showResultDialog('Sync OneDrive Gagal', '$e', false);
     }
   }
 
@@ -252,9 +306,9 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
   }
 
   // ==========================================================================
-  // 2. IMPOR 1 PINTU (IMPOR DATA SEKALIGUS DARI FILE LOKAL)
+  // 2. IMPOR DATA SEKALIGUS (ALL RS, MUTASI DEPOSIT, PENGIRIM, + BELUM TUNTAS)
   // ==========================================================================
-  Future<void> _importLocalSpreadsheet({bool fromDrawer = true}) async {
+  Future<void> _importDataSekaligus({bool fromDrawer = true}) async {
     if (fromDrawer && Navigator.canPop(context)) {
       Navigator.pop(context);
     }
@@ -288,7 +342,11 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
             children: [
               CircularProgressIndicator(),
               SizedBox(width: 16),
-              Expanded(child: Text('Membaca tabel BELUM TUNTAS...')),
+              Expanded(
+                child: Text(
+                  'Membaca All RS, Mutasi Deposit & Pengirim...',
+                ),
+              ),
             ],
           ),
         ),
@@ -310,15 +368,15 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
       }
 
       final parsedTables =
-          BillingDbHelper.parseSpreadsheetBytes(bytes, fileName);
-      final msg = await BillingDbHelper.instance.importBelumTuntasWorkbook(
+          SpreadsheetParser.parseSpreadsheetBytes(bytes, fileName);
+      final msg = await BillingDbHelper.instance.importAllDataSekaligus(
         parsedTables,
         sourceLabel: fileName,
       );
 
       if (mounted) Navigator.pop(context);
       await _loadData();
-      _showResultDialog('Impor Berhasil', msg, true);
+      _showResultDialog('Impor Data Berhasil', msg, true);
     } catch (e) {
       if (mounted && Navigator.canPop(context)) {
         Navigator.pop(context);
@@ -339,7 +397,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
       Navigator.pop(context);
     }
 
-    if (_allData.isEmpty) {
+    if (_belumTuntasList.isEmpty) {
       _showResultDialog(
         'Data Kosong',
         'Belum ada data tabel Belum Tuntas untuk diekspor ke Excel.',
@@ -351,7 +409,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     try {
       final xlsxBytes = BelumTuntasExcelExporter.buildBackupXlsx(
         headers: _savedHeaders,
-        items: _allData,
+        items: _belumTuntasList,
       );
 
       final now = DateTime.now();
@@ -375,10 +433,10 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     }
   }
 
-  Future<void> _toggleRekapForRs(BelumTuntasItem rs,
+  Future<void> _toggleRekapByKode(String kode, String nama, bool currentlyInRekap,
       {VoidCallback? onUpdated}) async {
-    final targetState = !rs.isInRekap;
-    await BillingDbHelper.instance.setRekapStatus(rs.kode, targetState);
+    final targetState = !currentlyInRekap;
+    await BillingDbHelper.instance.setRekapStatus(kode, targetState);
     await _loadData();
     onUpdated?.call();
     if (!mounted) return;
@@ -387,215 +445,12 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
       SnackBar(
         content: Text(
           targetState
-              ? '${rs.kode} (${rs.nama}) ditambahkan ke Rekap Follow-Up'
-              : '${rs.kode} dihapus dari Rekap Follow-Up',
+              ? '$kode ($nama) ditambahkan ke Rekap Follow-Up'
+              : '$kode dihapus dari Rekap Follow-Up',
         ),
         duration: const Duration(seconds: 2),
       ),
     );
-  }
-
-  Future<void> _showPickRekapItemsDialog({VoidCallback? onUpdated}) async {
-    final Set<String> selectedKodes = {
-      for (final rs in _allData)
-        if (rs.isInRekap) rs.kode.toUpperCase()
-    };
-    final pickSearchCtrl = TextEditingController();
-    bool onlyNotedFilter = false;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final q = pickSearchCtrl.text.trim().toLowerCase();
-          final candidates = _allData.where((rs) {
-            if (onlyNotedFilter && rs.latestNote == null) return false;
-            if (q.isEmpty) return true;
-            final noteText = rs.latestNote != null
-                ? '${rs.latestNote!.statusFollowup} ${rs.latestNote!.catatan} ${rs.latestNote!.janjiBayarDate}'
-                    .toLowerCase()
-                : '';
-            return rs.kode.toLowerCase().contains(q) ||
-                rs.nama.toLowerCase().contains(q) ||
-                rs.kodeUpline.toLowerCase().contains(q) ||
-                noteText.contains(q);
-          }).toList();
-
-          return AlertDialog(
-            title: Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    'Pilih RS ke Rekap Follow-Up',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
-                ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: Colors.indigo.shade100,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    '${selectedKodes.length} dipilih',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.indigo,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            content: SizedBox(
-              width: double.maxFinite,
-              height: 440,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    controller: pickSearchCtrl,
-                    onChanged: (_) => setDialogState(() {}),
-                    decoration: InputDecoration(
-                      hintText: 'Cari kode, nama RS, upline, atau catatan...',
-                      prefixIcon: const Icon(Icons.search, size: 20),
-                      border: const OutlineInputBorder(),
-                      isDense: true,
-                      suffixIcon: pickSearchCtrl.text.isNotEmpty
-                          ? IconButton(
-                              icon: const Icon(Icons.clear, size: 18),
-                              onPressed: () {
-                                pickSearchCtrl.clear();
-                                setDialogState(() {});
-                              },
-                            )
-                          : null,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        FilterChip(
-                          label: const Text('Hanya Ber-Catatan',
-                              style: TextStyle(fontSize: 11.5)),
-                          selected: onlyNotedFilter,
-                          onSelected: (v) =>
-                              setDialogState(() => onlyNotedFilter = v),
-                        ),
-                        const SizedBox(width: 6),
-                        ActionChip(
-                          avatar: const Icon(Icons.done_all, size: 16),
-                          label: const Text('Pilih Semua',
-                              style: TextStyle(fontSize: 11.5)),
-                          onPressed: () {
-                            setDialogState(() {
-                              for (final rs in _allData) {
-                                selectedKodes.add(rs.kode.toUpperCase());
-                              }
-                            });
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        ActionChip(
-                          avatar: const Icon(Icons.event_available, size: 16),
-                          label: const Text('Pilih Ber-Catatan',
-                              style: TextStyle(fontSize: 11.5)),
-                          onPressed: () {
-                            setDialogState(() {
-                              for (final rs in _allData) {
-                                if (rs.latestNote != null) {
-                                  selectedKodes.add(rs.kode.toUpperCase());
-                                }
-                              }
-                            });
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 10),
-                  Expanded(
-                    child: candidates.isEmpty
-                        ? const Center(
-                            child: Text(
-                              'Tidak ada RS yang cocok dengan pencarian.',
-                              style: TextStyle(color: Colors.grey),
-                            ),
-                          )
-                        : ListView.separated(
-                            itemCount: candidates.length,
-                            separatorBuilder: (_, __) =>
-                                const Divider(height: 1),
-                            itemBuilder: (_, index) {
-                              final rs = candidates[index];
-                              final upper = rs.kode.toUpperCase();
-                              final isChecked = selectedKodes.contains(upper);
-                              final note = rs.latestNote;
-
-                              return CheckboxListTile(
-                                dense: true,
-                                value: isChecked,
-                                controlAffinity:
-                                    ListTileControlAffinity.leading,
-                                title: Text(
-                                  '${rs.kode} • ${rs.nama}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 13),
-                                ),
-                                subtitle: Text(
-                                  note != null
-                                      ? '${note.statusFollowup}${note.janjiBayarDate.isNotEmpty ? " (${note.janjiBayarDate})" : ""}: ${note.catatan}'
-                                      : 'Tagihan: ${formatRupiah(rs.tagihan)} | Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline}',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 11.5),
-                                ),
-                                onChanged: (val) {
-                                  setDialogState(() {
-                                    if (val == true) {
-                                      selectedKodes.add(upper);
-                                    } else {
-                                      selectedKodes.remove(upper);
-                                    }
-                                  });
-                                },
-                              );
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Batal'),
-              ),
-              FilledButton.icon(
-                icon: const Icon(Icons.check, size: 18),
-                label: Text('Simpan Pilihan (${selectedKodes.length})'),
-                onPressed: () => Navigator.pop(ctx, true),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-
-    pickSearchCtrl.dispose();
-
-    if (confirmed == true) {
-      await BillingDbHelper.instance.clearRekapItems();
-      await BillingDbHelper.instance.addMultipleToRekap(selectedKodes);
-      await _loadData();
-      onUpdated?.call();
-    }
   }
 
   Future<void> _saveBytesToDevice({
@@ -635,7 +490,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
   }
 
   Future<void> _exportRekapNow(
-    List<BelumTuntasItem> rekapItems, {
+    List<RekapReportItem> rekapItems, {
     required bool asPdf,
   }) async {
     if (rekapItems.isEmpty) {
@@ -709,7 +564,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     }
   }
 
-  Future<void> _previewRekapDialog(List<BelumTuntasItem> rekapItems) async {
+  Future<void> _previewRekapDialog(List<RekapReportItem> rekapItems) async {
     if (rekapItems.isEmpty) {
       _showResultDialog(
         'Daftar Rekap Kosong',
@@ -872,237 +727,225 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
       useSafeArea: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
-          final rekapList = _allData.where((rs) => rs.isInRekap).toList();
-          final totalTagihan =
-              rekapList.fold<int>(0, (sum, rs) => sum + rs.tagihan);
+          return FutureBuilder<List<RekapReportItem>>(
+            future: BillingDbHelper.instance.getAllRekapReportItems(),
+            builder: (_, snap) {
+              final rekapList = snap.data ?? [];
+              final totalTagihan =
+                  rekapList.fold<int>(0, (sum, rs) => sum + rs.tagihan);
 
-          return DraggableScrollableSheet(
-            expand: false,
-            initialChildSize: 0.88,
-            maxChildSize: 0.96,
-            builder: (_, scrollCtrl) => Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.assignment_turned_in,
-                          color: Colors.indigo, size: 26),
-                      const SizedBox(width: 10),
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Rekap & Ekspor Follow-Up',
-                              style: TextStyle(
-                                  fontSize: 17, fontWeight: FontWeight.bold),
-                            ),
-                            Text(
-                              'Pilih RS lalu ekspor laporan ke JPG atau PDF',
-                              style: TextStyle(
-                                  fontSize: 12, color: Colors.black54),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (rekapList.isNotEmpty)
-                        TextButton.icon(
-                          icon: const Icon(Icons.delete_sweep,
-                              size: 18, color: Colors.red),
-                          label: const Text('Kosongkan',
-                              style:
-                                  TextStyle(color: Colors.red, fontSize: 12.5)),
-                          onPressed: () async {
-                            await BillingDbHelper.instance.clearRekapItems();
-                            await _loadData();
-                            setSheetState(() {});
-                          },
-                        ),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Card(
-                    color: Colors.indigo.shade50,
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
+              return DraggableScrollableSheet(
+                expand: false,
+                initialChildSize: 0.88,
+                maxChildSize: 0.96,
+                builder: (_, scrollCtrl) => Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
                       child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                          const Icon(Icons.assignment_turned_in,
+                              color: Colors.indigo, size: 26),
+                          const SizedBox(width: 10),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Rekap & Ekspor Follow-Up',
+                                  style: TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.bold),
+                                ),
+                                Text(
+                                  'Ekspor laporan ke JPG atau PDF',
+                                  style: TextStyle(
+                                      fontSize: 12, color: Colors.black54),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (rekapList.isNotEmpty)
+                            TextButton.icon(
+                              icon: const Icon(Icons.delete_sweep,
+                                  size: 18, color: Colors.red),
+                              label: const Text('Kosongkan',
+                                  style: TextStyle(
+                                      color: Colors.red, fontSize: 12.5)),
+                              onPressed: () async {
+                                await BillingDbHelper.instance
+                                    .clearRekapItems();
+                                await _loadData();
+                                setSheetState(() {});
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Card(
+                        color: Colors.indigo.shade50,
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Text(
-                                '${rekapList.length} RS Masuk Rekap',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 14.5,
-                                  color: Colors.indigo,
-                                ),
-                              ),
-                              Text(
-                                'Total Tagihan: ${formatRupiah(totalTagihan)}',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 13,
-                                  color: Colors.red.shade800,
-                                ),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${rekapList.length} RS Masuk Rekap',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14.5,
+                                      color: Colors.indigo,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Total Tagihan: ${formatRupiah(totalTagihan)}',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 13,
+                                      color: Colors.red.shade800,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
-                          FilledButton.icon(
-                            icon:
-                                const Icon(Icons.playlist_add_check, size: 20),
-                            label: const Text('Pilih RS'),
-                            onPressed: () => _showPickRekapItemsDialog(
-                              onUpdated: () => setSheetState(() {}),
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 12),
+                    Expanded(
+                      child: rekapList.isEmpty
+                          ? const Center(
+                              child: Padding(
+                                padding: EdgeInsets.all(24),
+                                child: Text(
+                                  'Belum ada RS yang dimasukkan ke Rekap Follow-Up.\nKetuk tombol "+ Rekap" pada daftar Belum Tuntas atau Data All RS.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(color: Colors.black54),
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              controller: scrollCtrl,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
+                              itemCount: rekapList.length,
+                              separatorBuilder: (_, __) =>
+                                  const Divider(height: 1),
+                              itemBuilder: (_, index) {
+                                final rs = rekapList[index];
+                                final note = rs.latestNote;
+                                return ListTile(
+                                  leading: CircleAvatar(
+                                    radius: 15,
+                                    backgroundColor: Colors.indigo.shade100,
+                                    child: Text(
+                                      '${index + 1}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.indigo,
+                                      ),
+                                    ),
+                                  ),
+                                  title: Text(
+                                    '${rs.kode} • ${rs.nama}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13.5),
+                                  ),
+                                  subtitle: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Tagihan: ${formatRupiah(rs.tagihan)} | Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline}',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: rs.tagihan > 0
+                                              ? Colors.red.shade800
+                                              : Colors.green.shade800,
+                                        ),
+                                      ),
+                                      Text(
+                                        note != null
+                                            ? '${note.statusFollowup}${note.janjiBayarDate.isNotEmpty ? " (${note.janjiBayarDate})" : ""}: ${note.catatan}'
+                                            : 'Belum ada catatan follow-up',
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ],
+                                  ),
+                                  trailing: IconButton(
+                                    icon: const Icon(
+                                        Icons.remove_circle_outline,
+                                        color: Colors.red),
+                                    tooltip: 'Keluarkan dari Rekap',
+                                    onPressed: () async {
+                                      await BillingDbHelper.instance
+                                          .setRekapStatus(rs.kode, false);
+                                      await _loadData();
+                                      setSheetState(() {});
+                                    },
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 14),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade100,
+                        border:
+                            Border(top: BorderSide(color: Colors.grey.shade300)),
+                      ),
+                      child: Row(
+                        children: [
+                          OutlinedButton.icon(
+                            icon: const Icon(Icons.visibility, size: 18),
+                            label: const Text('Preview'),
+                            onPressed: rekapList.isEmpty
+                                ? null
+                                : () => _previewRekapDialog(rekapList),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton.tonalIcon(
+                              icon: const Icon(Icons.image, size: 18),
+                              label: const Text('Ekspor JPG'),
+                              onPressed: rekapList.isEmpty
+                                  ? null
+                                  : () =>
+                                      _exportRekapNow(rekapList, asPdf: false),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton.icon(
+                              icon: const Icon(Icons.picture_as_pdf, size: 18),
+                              label: const Text('Ekspor PDF'),
+                              onPressed: rekapList.isEmpty
+                                  ? null
+                                  : () =>
+                                      _exportRekapNow(rekapList, asPdf: true),
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ),
+                  ],
                 ),
-                const Divider(height: 12),
-                Expanded(
-                  child: rekapList.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.playlist_add,
-                                    size: 54, color: Colors.grey.shade400),
-                                const SizedBox(height: 10),
-                                const Text(
-                                  'Belum ada RS yang dimasukkan ke Rekap Follow-Up.\nKetuk tombol "Pilih RS" di atas atau tombol "+ Rekap" pada daftar tagihan.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(color: Colors.black54),
-                                ),
-                                const SizedBox(height: 14),
-                                FilledButton.tonalIcon(
-                                  icon: const Icon(Icons.checklist),
-                                  label: const Text('Pilih RS Sekarang'),
-                                  onPressed: () => _showPickRekapItemsDialog(
-                                    onUpdated: () => setSheetState(() {}),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      : ListView.separated(
-                          controller: scrollCtrl,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          itemCount: rekapList.length,
-                          separatorBuilder: (_, __) => const Divider(height: 1),
-                          itemBuilder: (_, index) {
-                            final rs = rekapList[index];
-                            final note = rs.latestNote;
-                            return ListTile(
-                              onTap: () => _openRsDetail(rs),
-                              leading: CircleAvatar(
-                                radius: 15,
-                                backgroundColor: Colors.indigo.shade100,
-                                child: Text(
-                                  '${index + 1}',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.indigo,
-                                  ),
-                                ),
-                              ),
-                              title: Text(
-                                '${rs.kode} • ${rs.nama}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13.5),
-                              ),
-                              subtitle: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Tagihan: ${formatRupiah(rs.tagihan)} | Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline}',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: rs.tagihan > 0
-                                          ? Colors.red.shade800
-                                          : Colors.green.shade800,
-                                    ),
-                                  ),
-                                  Text(
-                                    note != null
-                                        ? '${note.statusFollowup}${note.janjiBayarDate.isNotEmpty ? " (${note.janjiBayarDate})" : ""}: ${note.catatan}'
-                                        : 'Belum ada catatan follow-up',
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 12),
-                                  ),
-                                ],
-                              ),
-                              trailing: IconButton(
-                                icon: const Icon(Icons.remove_circle_outline,
-                                    color: Colors.red),
-                                tooltip: 'Keluarkan dari Rekap',
-                                onPressed: () async {
-                                  await BillingDbHelper.instance
-                                      .setRekapStatus(rs.kode, false);
-                                  await _loadData();
-                                  setSheetState(() {});
-                                },
-                              ),
-                            );
-                          },
-                        ),
-                ),
-                Container(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 14),
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade100,
-                    border:
-                        Border(top: BorderSide(color: Colors.grey.shade300)),
-                  ),
-                  child: Row(
-                    children: [
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.visibility, size: 18),
-                        label: const Text('Preview'),
-                        onPressed: rekapList.isEmpty
-                            ? null
-                            : () => _previewRekapDialog(rekapList),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: FilledButton.tonalIcon(
-                          icon: const Icon(Icons.image, size: 18),
-                          label: const Text('Ekspor JPG'),
-                          onPressed: rekapList.isEmpty
-                              ? null
-                              : () => _exportRekapNow(rekapList, asPdf: false),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: FilledButton.icon(
-                          icon: const Icon(Icons.picture_as_pdf, size: 18),
-                          label: const Text('Ekspor PDF'),
-                          onPressed: rekapList.isEmpty
-                              ? null
-                              : () => _exportRekapNow(rekapList, asPdf: true),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+              );
+            },
           );
         },
       ),
@@ -1112,9 +955,22 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
   Future<void> _showUplineFilterDialog() async {
     final nameMap = <String, String>{};
     final counts = <String, int>{};
-    for (final rs in _allData) {
+
+    final sourceList = _currentTab == 0
+        ? _belumTuntasList.map((e) => MapEntry(e.kode, e.kodeUpline))
+        : _allResellers.map((e) => MapEntry(e.kode, e.kodeUpline));
+
+    for (final rs in _allResellers) {
       nameMap[rs.kode.trim().toUpperCase()] = rs.nama;
-      final up = rs.kodeUpline.trim().toUpperCase();
+    }
+    for (final bt in _belumTuntasList) {
+      nameMap.putIfAbsent(bt.kode.trim().toUpperCase(), () => bt.nama);
+    }
+
+    int totalCount = 0;
+    for (final entry in sourceList) {
+      totalCount++;
+      final up = entry.value.trim().toUpperCase();
       counts[up] = (counts[up] ?? 0) + 1;
     }
 
@@ -1189,7 +1045,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                               style: TextStyle(fontWeight: FontWeight.bold),
                             ),
                             trailing: Text(
-                              '${_allData.length} RS',
+                              '$totalCount RS',
                               style: const TextStyle(
                                   fontSize: 12, color: Colors.black54),
                             ),
@@ -1268,111 +1124,6 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     }
   }
 
-  BelumTuntasItem _findCurrentRs(BelumTuntasItem fallback) {
-    final upper = fallback.kode.toUpperCase();
-    for (final item in _allData) {
-      if (item.kode.toUpperCase() == upper) return item;
-    }
-    return fallback;
-  }
-
-  void _showAboutAppDialog({bool fromDrawer = false}) {
-    if (fromDrawer && Navigator.canPop(context)) {
-      Navigator.pop(context);
-    }
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        icon: CircleAvatar(
-          radius: 26,
-          backgroundColor: Colors.indigo.shade100,
-          child: const Icon(Icons.fact_check, size: 30, color: Colors.indigo),
-        ),
-        title: const Text(
-          'Cek Tagihan Belum Tuntas',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-        ),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: Colors.indigo.shade50,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Text(
-                      'Versi 2.0.0 • Khusus Tabel Belum Tuntas',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.indigo,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  'Tentang Pembuat:',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                ),
-                const SizedBox(height: 4),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.grey.shade100,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Tuwuh Widadi',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 14.5),
-                      ),
-                      Text(
-                        'New Label Store Dev',
-                        style: TextStyle(fontSize: 12, color: Colors.black54),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  'Fitur Utama Versi Khusus Ini:',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  '• Sinkronisasi langsung tabel "BELUM TUNTAS" dari link publik OneDrive (1drv.ms).\n'
-                  '• Impor 1 pintu (Impor Data Sekaligus) membaca semua kolom tabel Belum Tuntas.\n'
-                  '• Ekspor cadangan file Excel (.xlsx) persis struktur aslinya agar siap diimpor ulang kapan saja.\n'
-                  '• Catatan follow-up, janji bayar, serta ekspor rekap ke JPG & PDF.',
-                  style: TextStyle(fontSize: 12, height: 1.4),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Tutup'),
-          ),
-        ],
-      ),
-    );
-  }
-
   void _showResultDialog(String title, String message, bool isSuccess) {
     if (!mounted) return;
     showDialog(
@@ -1395,66 +1146,14 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     );
   }
 
-  Widget _buildStatusBadges(BelumTuntasItem rs, {bool isLarge = false}) {
-    final fontSize = isLarge ? 12.0 : 10.5;
-    final padH = isLarge ? 10.0 : 7.0;
-    final padV = isLarge ? 4.0 : 2.0;
-
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (rs.jadwal.isNotEmpty && rs.jadwal != '-')
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: padH, vertical: padV),
-            decoration: BoxDecoration(
-              color: Colors.indigo.shade600,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Text(
-              rs.jadwal,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: fontSize,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        if (rs.isSuspend) ...[
-          const SizedBox(width: 4),
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: padH, vertical: padV),
-            decoration: BoxDecoration(
-              color: Colors.red.shade700,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Text(
-              'SUSPEND',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: fontSize,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  String _toWaPhone(String phone) {
-    String waNum = phone.replaceAll(RegExp(r'[^0-9]'), '');
-    if (waNum.startsWith('0')) {
-      waNum = '62${waNum.substring(1)}';
-    }
-    return waNum;
-  }
-
   Future<void> _callWhatsApp(
     String phone,
-    BelumTuntasItem rs, {
+    String kode,
+    String nama,
+    int tagihan, {
     VoidCallback? onNoteAdded,
   }) async {
-    final waNum = _toWaPhone(phone);
+    final waNum = toWaPhone(phone);
     bool launched = false;
 
     try {
@@ -1489,12 +1188,13 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Telp WA ke ${rs.nama} ($phone)'),
+        content: Text('Telp WA ke $nama ($phone)'),
         duration: const Duration(seconds: 6),
         action: SnackBarAction(
           label: 'Catat Hasil',
           onPressed: () => _showAddNoteDialog(
-            rs,
+            kode,
+            nama,
             initialStatus: 'Sudah Ditelp WA',
             onSaved: onNoteAdded,
           ),
@@ -1505,12 +1205,14 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
 
   Future<void> _chatWhatsApp(
     String phone,
-    BelumTuntasItem rs, {
+    String kode,
+    String nama,
+    int tagihan, {
     VoidCallback? onNoteAdded,
   }) async {
-    final waNum = _toWaPhone(phone);
+    final waNum = toWaPhone(phone);
     final text = Uri.encodeComponent(
-      'Halo ${rs.nama} (${rs.kode}), info tagihan belum tuntas saat ini sebesar ${formatRupiah(rs.tagihan)}. Mohon konfirmasi pembayarannya ya. Terima kasih.',
+      'Halo $nama ($kode), info tagihan saat ini sebesar ${formatRupiah(tagihan)}. Mohon konfirmasi pembayarannya ya. Terima kasih.',
     );
     bool launched = false;
 
@@ -1535,12 +1237,13 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Chat WA ke ${rs.nama} ($phone)'),
+        content: Text('Chat WA ke $nama ($phone)'),
         duration: const Duration(seconds: 6),
         action: SnackBarAction(
           label: 'Catat Hasil',
           onPressed: () => _showAddNoteDialog(
-            rs,
+            kode,
+            nama,
             initialStatus: 'Chat WA Terkirim',
             onSaved: onNoteAdded,
           ),
@@ -1550,7 +1253,8 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
   }
 
   Future<void> _showAddNoteDialog(
-    BelumTuntasItem rs, {
+    String kode,
+    String nama, {
     String initialStatus = 'Janji Bayar',
     VoidCallback? onSaved,
   }) async {
@@ -1571,7 +1275,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          title: Text('Catatan & Janji Bayar\n${rs.kode} • ${rs.nama}',
+          title: Text('Catatan & Janji Bayar\n$kode • $nama',
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
           content: SingleChildScrollView(
             child: Column(
@@ -1673,7 +1377,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
               onPressed: () async {
                 final text = noteCtrl.text.trim();
                 await BillingDbHelper.instance.addFollowUpNote(
-                  kodeRs: rs.kode,
+                  kodeRs: kode,
                   statusFollowup: selectedStatus,
                   janjiBayarDate: janjiDateStr,
                   catatan: text.isEmpty ? selectedStatus : text,
@@ -1695,24 +1399,54 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     }
   }
 
-  void _openRsDetail(BelumTuntasItem rs) {
+  // ==========================================================================
+  // DETAIL SHEET UNTUK RS (MENDUKUNG ITEM BELUM TUNTAS MAUPUN ALL RS)
+  // ==========================================================================
+  void _openDetailSheet({
+    required String kode,
+    required String nama,
+    required String kodeUpline,
+    required String namaPemilik,
+    required String jadwal,
+    required String keterangan,
+    required String tglAktivitas,
+    required int limitSaldo,
+    required int saldo,
+    required int tagihan,
+    required bool isAktif,
+    required bool isSuspend,
+    required List<String> phones,
+    required bool isInRekap,
+    Map<String, String> allColumns = const {},
+    String lastDepositDate = '-',
+    int lastDepositAmount = 0,
+    int daysSinceLastDeposit = -1,
+    bool isOverdue7Days = false,
+  }) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
-          final currentRs = _findCurrentRs(rs);
-          final colsMap = currentRs.allColumnsMap;
+          final currentInRekap = _belumTuntasList.any(
+                  (e) => e.kode == kode && e.isInRekap) ||
+              _allResellers.any((e) => e.kode == kode && e.isInRekap);
 
           return DraggableScrollableSheet(
             expand: false,
             initialChildSize: 0.88,
             maxChildSize: 0.96,
-            builder: (_, scrollCtrl) => FutureBuilder<List<FollowUpNote>>(
-              future: BillingDbHelper.instance.getNotesForRs(currentRs.kode),
+            builder: (_, scrollCtrl) => FutureBuilder<List<dynamic>>(
+              future: Future.wait([
+                BillingDbHelper.instance.getNotesForRs(kode),
+                BillingDbHelper.instance.getDepositsForRs(kode),
+              ]),
               builder: (context, snapshot) {
-                final notes = snapshot.data ?? [];
+                final notes =
+                    (snapshot.data?[0] as List<FollowUpNote>?) ?? [];
+                final depos =
+                    (snapshot.data?[1] as List<DepositMutation>?) ?? [];
 
                 return ListView(
                   controller: scrollCtrl,
@@ -1726,26 +1460,41 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${currentRs.kode} • ${currentRs.nama}',
+                                '$kode • $nama',
                                 style: const TextStyle(
                                     fontSize: 18, fontWeight: FontWeight.bold),
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                'Upline: ${currentRs.kodeUpline.isEmpty ? "-" : currentRs.kodeUpline}'
-                                '${currentRs.namaPemilik.isNotEmpty ? " | Penjab: ${currentRs.namaPemilik}" : ""}',
+                                'Upline: ${kodeUpline.isEmpty ? "-" : kodeUpline}'
+                                '${namaPemilik.isNotEmpty ? " | Penjab: $namaPemilik" : ""}',
                               ),
                             ],
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        _buildStatusBadges(currentRs, isLarge: true),
+                        if (isSuspend)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade700,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Text(
+                              'SUSPEND',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                     const SizedBox(height: 10),
                     SizedBox(
                       width: double.infinity,
-                      child: currentRs.isInRekap
+                      child: currentInRekap
                           ? FilledButton.icon(
                               style: FilledButton.styleFrom(
                                 backgroundColor: Colors.teal.shade700,
@@ -1753,23 +1502,27 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                               icon: const Icon(Icons.check_circle, size: 19),
                               label: const Text(
                                   'Terdaftar di Rekap Follow-Up (Ketuk untuk Hapus)'),
-                              onPressed: () => _toggleRekapForRs(
-                                currentRs,
+                              onPressed: () => _toggleRekapByKode(
+                                kode,
+                                nama,
+                                currentInRekap,
                                 onUpdated: () => setSheetState(() {}),
                               ),
                             )
                           : OutlinedButton.icon(
                               icon: const Icon(Icons.playlist_add, size: 20),
                               label: const Text('Tambah ke Rekap Follow-Up'),
-                              onPressed: () => _toggleRekapForRs(
-                                currentRs,
+                              onPressed: () => _toggleRekapByKode(
+                                kode,
+                                nama,
+                                currentInRekap,
                                 onUpdated: () => setSheetState(() {}),
                               ),
                             ),
                     ),
                     const Divider(height: 20),
                     Card(
-                      color: currentRs.tagihan > 0
+                      color: tagihan > 0
                           ? Colors.red.shade50
                           : Colors.green.shade50,
                       child: Padding(
@@ -1779,29 +1532,48 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                const Text('Tagihan Belum Tuntas:',
+                                const Text('Tagihan:',
                                     style:
                                         TextStyle(fontWeight: FontWeight.bold)),
                                 Text(
-                                  formatRupiah(currentRs.tagihan),
+                                  formatRupiah(tagihan),
                                   style: TextStyle(
                                     fontSize: 18,
                                     fontWeight: FontWeight.bold,
-                                    color: currentRs.tagihan > 0
+                                    color: tagihan > 0
                                         ? Colors.red.shade900
                                         : Colors.green.shade800,
                                   ),
                                 ),
                               ],
                             ),
-                            if (currentRs.limitSaldo != 0) ...[
+                            if (limitSaldo != 0) ...[
                               const SizedBox(height: 4),
                               Row(
                                 mainAxisAlignment:
                                     MainAxisAlignment.spaceBetween,
                                 children: [
                                   const Text('Limit Saldo:'),
-                                  Text(formatRupiah(currentRs.limitSaldo)),
+                                  Text(formatRupiah(limitSaldo)),
+                                ],
+                              ),
+                            ],
+                            if (lastDepositDate != '-') ...[
+                              const SizedBox(height: 4),
+                              Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  const Text('Deposit Terakhir:'),
+                                  Text(
+                                    '$lastDepositDate (${formatRupiah(lastDepositAmount)})',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      color: isOverdue7Days
+                                          ? Colors.deepOrange
+                                          : Colors.black87,
+                                    ),
+                                  ),
                                 ],
                               ),
                             ],
@@ -1822,7 +1594,8 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                           icon: const Icon(Icons.add_comment, size: 18),
                           label: const Text('Input Catatan'),
                           onPressed: () => _showAddNoteDialog(
-                            currentRs,
+                            kode,
+                            nama,
                             onSaved: () => setSheetState(() {}),
                           ),
                         ),
@@ -1876,15 +1649,15 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                               ),
                             ),
                           )),
-                    if (currentRs.phones.isNotEmpty) ...[
+                    if (phones.isNotEmpty) ...[
                       const SizedBox(height: 14),
                       const Text(
-                        'Kontak WhatsApp:',
+                        'Kontak WhatsApp (Dari Sheet Pengirim):',
                         style: TextStyle(
                             fontWeight: FontWeight.bold, fontSize: 15),
                       ),
                       const SizedBox(height: 6),
-                      ...currentRs.phones.map((phone) => Card(
+                      ...phones.map((phone) => Card(
                             child: ListTile(
                               dense: true,
                               leading: const Icon(Icons.phone_android,
@@ -1901,7 +1674,9 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                                     tooltip: 'Telepon via WhatsApp',
                                     onPressed: () => _callWhatsApp(
                                       phone,
-                                      currentRs,
+                                      kode,
+                                      nama,
+                                      tagihan,
                                       onNoteAdded: () => setSheetState(() {}),
                                     ),
                                   ),
@@ -1912,7 +1687,9 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                                     tooltip: 'Chat Tagihan via WhatsApp',
                                     onPressed: () => _chatWhatsApp(
                                       phone,
-                                      currentRs,
+                                      kode,
+                                      nama,
+                                      tagihan,
                                       onNoteAdded: () => setSheetState(() {}),
                                     ),
                                   ),
@@ -1921,56 +1698,89 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                             ),
                           )),
                     ],
-                    const SizedBox(height: 14),
-                    const Text(
-                      'Semua Kolom Asli Tabel Belum Tuntas:',
-                      style:
-                          TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                    ),
-                    const SizedBox(height: 6),
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade50,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.grey.shade300),
+                    if (allColumns.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      const Text(
+                        'Semua Kolom Asli Tabel Belum Tuntas:',
+                        style: TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 15),
                       ),
-                      child: Column(
-                        children: colsMap.entries.map((entry) {
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  flex: 4,
-                                  child: Text(
-                                    entry.key,
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: Colors.black54,
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade50,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.grey.shade300),
+                        ),
+                        child: Column(
+                          children: allColumns.entries.map((entry) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(
+                                    flex: 4,
+                                    child: Text(
+                                      entry.key,
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.black54,
+                                      ),
                                     ),
                                   ),
-                                ),
-                                const Text(': ',
-                                    style: TextStyle(color: Colors.black54)),
-                                Expanded(
-                                  flex: 6,
-                                  child: Text(
-                                    entry.value.isEmpty ? '-' : entry.value,
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.bold,
+                                  const Text(': ',
+                                      style: TextStyle(color: Colors.black54)),
+                                  Expanded(
+                                    flex: 6,
+                                    child: Text(
+                                      entry.value.isEmpty ? '-' : entry.value,
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.bold,
+                                      ),
                                     ),
                                   ),
+                                ],
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ),
+                    ],
+                    if (depos.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        'Riwayat Mutasi Deposit (${depos.length}):',
+                        style: const TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 15),
+                      ),
+                      const SizedBox(height: 6),
+                      ...depos.take(15).map((d) => Card(
+                            child: ListTile(
+                              dense: true,
+                              leading: Icon(
+                                d.isPenarikan
+                                    ? Icons.arrow_upward
+                                    : Icons.arrow_downward,
+                                color:
+                                    d.isPenarikan ? Colors.red : Colors.green,
+                              ),
+                              title: Text(
+                                formatRupiah(d.jumlah),
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  color: d.isPenarikan
+                                      ? Colors.red.shade800
+                                      : Colors.green.shade800,
                                 ),
-                              ],
+                              ),
+                              subtitle: Text('${d.tanggal} • ${d.keterangan}'),
                             ),
-                          );
-                        }).toList(),
-                      ),
-                    ),
+                          )),
+                    ],
                   ],
                 );
               },
@@ -1981,43 +1791,839 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildBelumTuntasTab() {
     final baseScope = _selectedUpline == null
-        ? _allData
-        : _allData
+        ? _belumTuntasList
+        : _belumTuntasList
             .where((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline)
             .toList();
     final totalTagihanScope =
         baseScope.fold<int>(0, (sum, e) => sum + e.tagihan);
     final notedCount = baseScope.where((e) => e.latestNote != null).length;
     final suspendCount = baseScope.where((e) => e.isSuspend).length;
-    final rekapCount = _allData.where((e) => e.isInRekap).length;
+    final inRekapBtCount = baseScope.where((e) => e.isInRekap).length;
 
+    return Column(
+      children: [
+        Container(
+          margin: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.indigo.shade50,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Colors.indigo.shade100),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${baseScope.length} Akun Belum Tuntas',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.indigo,
+                      ),
+                    ),
+                    Text(
+                      formatRupiah(totalTagihanScope),
+                      style: TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.red.shade800,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.cloud_download, size: 18),
+                label: const Text('OneDrive', style: TextStyle(fontSize: 12)),
+                onPressed: _syncFromOneDrive,
+              ),
+              const SizedBox(width: 6),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.download, size: 18),
+                label: const Text('.XLSX', style: TextStyle(fontSize: 12)),
+                onPressed: _exportBackupExcel,
+              ),
+            ],
+          ),
+        ),
+        _buildSearchAndUplineBar(),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              FilterChip(
+                label: Text('Semua (${baseScope.length})'),
+                selected: !_btOnlyHasNote && !_btOnlySuspended && !_btOnlyInRekap,
+                onSelected: (_) {
+                  _btOnlyHasNote = false;
+                  _btOnlySuspended = false;
+                  _btOnlyInRekap = false;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Masuk Rekap ($inRekapBtCount)'),
+                selected: _btOnlyInRekap,
+                selectedColor: Colors.teal.shade100,
+                onSelected: (v) {
+                  _btOnlyInRekap = v;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Catatan ($notedCount)'),
+                selected: _btOnlyHasNote,
+                selectedColor: Colors.amber.shade100,
+                onSelected: (v) {
+                  _btOnlyHasNote = v;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Suspend ($suspendCount)'),
+                selected: _btOnlySuspended,
+                selectedColor: Colors.red.shade100,
+                onSelected: (v) {
+                  _btOnlySuspended = v;
+                  _applyFilter();
+                },
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 8),
+        Expanded(
+          child: _filteredBelumTuntas.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text(
+                          'Belum ada data Tabel Belum Tuntas.\nKetuk "Sync OneDrive" untuk menarik tabel dari link OneDrive.',
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 14),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            FilledButton.icon(
+                              icon: const Icon(Icons.cloud_download),
+                              label: const Text('Sync OneDrive'),
+                              onPressed: _syncFromOneDrive,
+                            ),
+                            FilledButton.tonalIcon(
+                              icon: const Icon(Icons.upload_file),
+                              label: const Text('Impor Data Sekaligus'),
+                              onPressed: () =>
+                                  _importDataSekaligus(fromDrawer: false),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: _filteredBelumTuntas.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final rs = _filteredBelumTuntas[index];
+                    final note = rs.latestNote;
+                    return ListTile(
+                      onTap: () => _openDetailSheet(
+                        kode: rs.kode,
+                        nama: rs.nama,
+                        kodeUpline: rs.kodeUpline,
+                        namaPemilik: rs.namaPemilik,
+                        jadwal: rs.jadwal,
+                        keterangan: rs.keterangan,
+                        tglAktivitas: rs.tglAktivitas,
+                        limitSaldo: rs.limitSaldo,
+                        saldo: rs.saldo,
+                        tagihan: rs.tagihan,
+                        isAktif: rs.isAktif,
+                        isSuspend: rs.isSuspend,
+                        phones: rs.phones,
+                        isInRekap: rs.isInRekap,
+                        allColumns: rs.allColumnsMap,
+                      ),
+                      title: Row(
+                        children: [
+                          Text(rs.kode,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(rs.nama,
+                                overflow: TextOverflow.ellipsis),
+                          ),
+                          if (rs.jadwal.isNotEmpty && rs.jadwal != '-')
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.indigo.shade600,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                rs.jadwal,
+                                style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                        ],
+                      ),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline}'
+                            '${rs.namaPemilik.isNotEmpty ? " | Penjab: ${rs.namaPemilik}" : ""}'
+                            '${rs.tglAktivitas.isNotEmpty ? " | ${rs.tglAktivitas}" : ""}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  rs.tagihan > 0
+                                      ? 'Tagihan: ${formatRupiah(rs.tagihan)}'
+                                      : 'Saldo: ${formatRupiah(rs.saldo)}',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: rs.tagihan > 0
+                                        ? Colors.red.shade800
+                                        : Colors.green.shade800,
+                                  ),
+                                ),
+                              ),
+                              _buildRekapChip(
+                                isInRekap: rs.isInRekap,
+                                onTap: () => _toggleRekapByKode(
+                                    rs.kode, rs.nama, rs.isInRekap),
+                              ),
+                            ],
+                          ),
+                          if (note != null)
+                            Container(
+                              margin: const EdgeInsets.only(top: 4),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade100,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                note.janjiBayarDate.isNotEmpty
+                                    ? '📌 ${note.statusFollowup} (${note.janjiBayarDate}): ${note.catatan}'
+                                    : '📌 ${note.statusFollowup}: ${note.catatan}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.brown.shade900,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAllRsTab() {
+    final baseScope = _selectedUpline == null
+        ? _allResellers
+        : _allResellers
+            .where((e) => e.kodeUpline.trim().toUpperCase() == _selectedUpline)
+            .toList();
+    final minusCount = baseScope.where((e) => e.tagihan > 0).length;
+    final overdueCount = baseScope.where((e) => e.isOverdue7Days).length;
+    final notedCount = baseScope.where((e) => e.latestNote != null).length;
+    final suspendCount = baseScope.where((e) => e.isSuspend).length;
+
+    return Column(
+      children: [
+        const SizedBox(height: 8),
+        _buildSearchAndUplineBar(),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              FilterChip(
+                label: Text('Semua (${baseScope.length})'),
+                selected: _rsSubFilter == 0,
+                onSelected: (_) {
+                  _rsSubFilter = 0;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Tagihan (-) ($minusCount)'),
+                selected: _rsSubFilter == 1,
+                selectedColor: Colors.red.shade100,
+                onSelected: (_) {
+                  _rsSubFilter = 1;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Jatuh Tempo ≥7 Hr ($overdueCount)'),
+                selected: _rsSubFilter == 2,
+                selectedColor: Colors.orange.shade100,
+                onSelected: (_) {
+                  _rsSubFilter = 2;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Catatan ($notedCount)'),
+                selected: _rsSubFilter == 3,
+                selectedColor: Colors.amber.shade100,
+                onSelected: (_) {
+                  _rsSubFilter = 3;
+                  _applyFilter();
+                },
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('Suspend ($suspendCount)'),
+                selected: _rsSubFilter == 4,
+                selectedColor: Colors.red.shade100,
+                onSelected: (_) {
+                  _rsSubFilter = 4;
+                  _applyFilter();
+                },
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 8),
+        Expanded(
+          child: _filteredResellers.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text(
+                          'Belum ada data All RS.\nGunakan "Impor Data Sekaligus" untuk mengimpor All RS, Mutasi & Pengirim.',
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 12),
+                        FilledButton.icon(
+                          icon: const Icon(Icons.upload_file),
+                          label: const Text('Impor Data Sekaligus'),
+                          onPressed: () =>
+                              _importDataSekaligus(fromDrawer: false),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: _filteredResellers.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final rs = _filteredResellers[index];
+                    final note = rs.latestNote;
+                    return ListTile(
+                      onTap: () => _openDetailSheet(
+                        kode: rs.kode,
+                        nama: rs.nama,
+                        kodeUpline: rs.kodeUpline,
+                        namaPemilik: rs.namaPemilik,
+                        jadwal: rs.jadwal,
+                        keterangan: rs.keterangan,
+                        tglAktivitas: rs.tglAktivitas,
+                        limitSaldo: rs.limitSaldo,
+                        saldo: rs.saldo,
+                        tagihan: rs.tagihan,
+                        isAktif: rs.isAktif,
+                        isSuspend: rs.isSuspend,
+                        phones: rs.phones,
+                        isInRekap: rs.isInRekap,
+                        lastDepositDate: rs.lastDepositDate,
+                        lastDepositAmount: rs.lastDepositAmount,
+                        daysSinceLastDeposit: rs.daysSinceLastDeposit,
+                        isOverdue7Days: rs.isOverdue7Days,
+                      ),
+                      title: Row(
+                        children: [
+                          Text(rs.kode,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(rs.nama,
+                                overflow: TextOverflow.ellipsis),
+                          ),
+                          if (rs.isOverdue7Days)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.deepOrange,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Text(
+                                '≥7 HARI',
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                        ],
+                      ),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline} | Depo Terakhir: ${rs.lastDepositDate}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  rs.tagihan > 0
+                                      ? 'Tagihan: ${formatRupiah(rs.tagihan)}'
+                                      : 'Saldo: ${formatRupiah(rs.saldo)}',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: rs.tagihan > 0
+                                        ? Colors.red.shade800
+                                        : Colors.green.shade800,
+                                  ),
+                                ),
+                              ),
+                              _buildRekapChip(
+                                isInRekap: rs.isInRekap,
+                                onTap: () => _toggleRekapByKode(
+                                    rs.kode, rs.nama, rs.isInRekap),
+                              ),
+                            ],
+                          ),
+                          if (note != null)
+                            Container(
+                              margin: const EdgeInsets.only(top: 4),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade100,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                note.janjiBayarDate.isNotEmpty
+                                    ? '📌 ${note.statusFollowup} (${note.janjiBayarDate}): ${note.catatan}'
+                                    : '📌 ${note.statusFollowup}: ${note.catatan}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.brown.shade900,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHistoriDepoTab() {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          child: TextField(
+            controller: _searchCtrl,
+            onChanged: (_) => _applyFilter(),
+            decoration: InputDecoration(
+              hintText: 'Cari kode RS, nama, tanggal, atau keterangan mutasi...',
+              prefixIcon: const Icon(Icons.search),
+              border: const OutlineInputBorder(),
+              isDense: true,
+              suffixIcon: _searchCtrl.text.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear),
+                      onPressed: () {
+                        _searchCtrl.clear();
+                        _applyFilter();
+                      },
+                    )
+                  : null,
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Menampilkan ${_filteredDeposits.length} Mutasi Deposit',
+                style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.black54),
+              ),
+              const Text(
+                'Merah = Penarikan / Koreksi',
+                style: TextStyle(fontSize: 11.5, color: Colors.red),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 6),
+        Expanded(
+          child: _filteredDeposits.isEmpty
+              ? const Center(
+                  child: Text(
+                    'Belum ada data Mutasi Deposit.\nImpor melalui menu "Impor Data Sekaligus".',
+                    textAlign: TextAlign.center,
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: _filteredDeposits.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final d = _filteredDeposits[index];
+                    return ListTile(
+                      dense: true,
+                      leading: CircleAvatar(
+                        radius: 17,
+                        backgroundColor: d.isPenarikan
+                            ? Colors.red.shade100
+                            : Colors.green.shade100,
+                        child: Icon(
+                          d.isPenarikan
+                              ? Icons.arrow_upward
+                              : Icons.arrow_downward,
+                          size: 18,
+                          color: d.isPenarikan ? Colors.red : Colors.green,
+                        ),
+                      ),
+                      title: Text(
+                        '${d.kodeRs}${d.namaRs.isNotEmpty ? " • ${d.namaRs}" : ""}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: Text(
+                        '${d.tanggal} • ${d.keterangan}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Text(
+                        formatRupiah(d.jumlah),
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13.5,
+                          color: d.isPenarikan
+                              ? Colors.red.shade800
+                              : Colors.green.shade800,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNoPengirimTab() {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          child: TextField(
+            controller: _searchCtrl,
+            onChanged: (_) => _applyFilter(),
+            decoration: InputDecoration(
+              hintText: 'Cari kode RS, nama toko, atau nomor HP/WA...',
+              prefixIcon: const Icon(Icons.search),
+              border: const OutlineInputBorder(),
+              isDense: true,
+              suffixIcon: _searchCtrl.text.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear),
+                      onPressed: () {
+                        _searchCtrl.clear();
+                        _applyFilter();
+                      },
+                    )
+                  : null,
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+          child: Row(
+            children: [
+              Text(
+                'Total ${_filteredSenders.length} Nomor Pengirim Terdaftar',
+                style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.black54),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 6),
+        Expanded(
+          child: _filteredSenders.isEmpty
+              ? const Center(
+                  child: Text(
+                    'Belum ada data No. Pengirim.\nImpor melalui menu "Impor Data Sekaligus".',
+                    textAlign: TextAlign.center,
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: _filteredSenders.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final s = _filteredSenders[index];
+                    return ListTile(
+                      leading: const CircleAvatar(
+                        backgroundColor: Color(0xFFDCFCE7),
+                        child: Icon(Icons.phone_android, color: Colors.green),
+                      ),
+                      title: Text(
+                        s.nomor,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: Text(
+                        '${s.kodeRs}${s.namaRs.isNotEmpty ? " • ${s.namaRs}" : ""}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton.filledTonal(
+                            icon: const Icon(Icons.call,
+                                color: Colors.teal, size: 20),
+                            tooltip: 'Telp WA',
+                            onPressed: () => _callWhatsApp(
+                                s.nomor, s.kodeRs, s.namaRs, s.tagihanRs),
+                          ),
+                          const SizedBox(width: 6),
+                          IconButton.filledTonal(
+                            icon: const Icon(Icons.chat,
+                                color: Colors.green, size: 20),
+                            tooltip: 'Chat WA',
+                            onPressed: () => _chatWhatsApp(
+                                s.nomor, s.kodeRs, s.namaRs, s.tagihanRs),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSearchAndUplineBar() {
     String uplineName = '';
     if (_selectedUpline != null && _selectedUpline!.isNotEmpty) {
-      for (final rs in _allData) {
+      for (final rs in _allResellers) {
         if (rs.kode.trim().toUpperCase() == _selectedUpline) {
           uplineName = rs.nama;
           break;
         }
       }
+      if (uplineName.isEmpty) {
+        for (final bt in _belumTuntasList) {
+          if (bt.kode.trim().toUpperCase() == _selectedUpline) {
+            uplineName = bt.nama;
+            break;
+          }
+        }
+      }
     }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+          child: TextField(
+            controller: _searchCtrl,
+            onChanged: (_) => _applyFilter(),
+            decoration: InputDecoration(
+              hintText: 'Cari ID/Kode, Nama Toko, Upline, Penjab, atau Catatan...',
+              prefixIcon: const Icon(Icons.search),
+              border: const OutlineInputBorder(),
+              isDense: true,
+              suffixIcon: _searchCtrl.text.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear),
+                      onPressed: () {
+                        _searchCtrl.clear();
+                        _applyFilter();
+                      },
+                    )
+                  : null,
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+          child: InkWell(
+            onTap: _showUplineFilterDialog,
+            borderRadius: BorderRadius.circular(4),
+            child: InputDecorator(
+              decoration: InputDecoration(
+                prefixIcon: Icon(
+                  Icons.account_tree_outlined,
+                  color: _selectedUpline != null ? Colors.indigo : null,
+                ),
+                border: const OutlineInputBorder(),
+                isDense: true,
+                filled: _selectedUpline != null,
+                fillColor:
+                    _selectedUpline != null ? Colors.indigo.shade50 : null,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                suffixIcon: _selectedUpline != null
+                    ? IconButton(
+                        icon: const Icon(Icons.clear, size: 20),
+                        onPressed: () {
+                          setState(() => _selectedUpline = null);
+                          _applyFilter();
+                        },
+                      )
+                    : const Icon(Icons.arrow_drop_down),
+              ),
+              child: Text(
+                _selectedUpline == null
+                    ? 'Filter Upline: Semua Upline'
+                    : _selectedUpline!.isEmpty
+                        ? 'Upline: (Tanpa Upline)'
+                        : 'Upline: $_selectedUpline${uplineName.isNotEmpty ? " • $uplineName" : ""}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: _selectedUpline != null
+                      ? FontWeight.bold
+                      : FontWeight.normal,
+                  color: _selectedUpline != null
+                      ? Colors.indigo.shade900
+                      : Colors.black87,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRekapChip({
+    required bool isInRekap,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: isInRekap ? Colors.teal.shade700 : Colors.indigo.shade50,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: isInRekap ? Colors.teal.shade700 : Colors.indigo.shade200,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              isInRekap ? Icons.check : Icons.add,
+              size: 13,
+              color: isInRekap ? Colors.white : Colors.indigo,
+            ),
+            const SizedBox(width: 3),
+            Text(
+              isInRekap ? 'Rekap' : '+ Rekap',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+                color: isInRekap ? Colors.white : Colors.indigo,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final titles = [
+      'Tagihan Belum Tuntas',
+      'Data All RS',
+      'Histori Deposit',
+      'No. Pengirim',
+    ];
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Tagihan Belum Tuntas'),
+        title: Text(titles[_currentTab]),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
           IconButton(
             icon: const Icon(Icons.cloud_sync),
-            tooltip: 'Sync dari OneDrive',
+            tooltip: 'Sync Belum Tuntas dari OneDrive',
             onPressed: _syncFromOneDrive,
           ),
           TextButton.icon(
             icon: Badge(
-              isLabelVisible: rekapCount > 0,
-              label: Text('$rekapCount'),
+              isLabelVisible: _rekapCount > 0,
+              label: Text('$_rekapCount'),
               child: const Icon(Icons.assignment_turned_in),
             ),
             label: const Text(
@@ -2043,7 +2649,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                   Icon(Icons.fact_check, color: Colors.white, size: 40),
                   SizedBox(height: 8),
                   Text(
-                    'Tagihan Belum Tuntas',
+                    'Cek Tagihan Rs',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 20,
@@ -2051,7 +2657,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
                     ),
                   ),
                   Text(
-                    'Sync OneDrive & Cadangan Excel',
+                    'Belum Tuntas • All RS • Mutasi • Pengirim',
                     style: TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                 ],
@@ -2060,7 +2666,7 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 10, 16, 6),
               child: Text(
-                'SUMBER DATA',
+                'IMPOR & SINKRONISASI DATA',
                 style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.bold,
@@ -2069,15 +2675,15 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
             ),
             ListTile(
               leading: const Icon(Icons.cloud_download, color: Colors.blue),
-              title: const Text('Sync dari OneDrive'),
-              subtitle: const Text('Ambil otomatis tabel Belum Tuntas'),
+              title: const Text('Sync OneDrive (Belum Tuntas)'),
+              subtitle: const Text('Tarik otomatis tabel Belum Tuntas'),
               onTap: () => _syncFromOneDrive(fromDrawer: true),
             ),
             ListTile(
               leading: const Icon(Icons.upload_file, color: Colors.indigo),
               title: const Text('Impor Data Sekaligus'),
-              subtitle: const Text('Pilih file .xlsx / .xls / .csv dari HP'),
-              onTap: () => _importLocalSpreadsheet(fromDrawer: true),
+              subtitle: const Text('All RS, Mutasi Deposit & Pengirim'),
+              onTap: () => _importDataSekaligus(fromDrawer: true),
             ),
             ListTile(
               leading: const Icon(Icons.link, color: Colors.blueGrey),
@@ -2099,372 +2705,56 @@ class _BelumTuntasHomeScreenState extends State<BelumTuntasHomeScreen> {
             ListTile(
               leading: const Icon(Icons.table_view, color: Colors.green),
               title: const Text('Ekspor Cadangan Excel (.xlsx)'),
-              subtitle: const Text('Format persis untuk impor ulang'),
+              subtitle: const Text('Format persis tabel Belum Tuntas'),
               onTap: () => _exportBackupExcel(fromDrawer: true),
             ),
             ListTile(
               leading: const Icon(Icons.assignment_turned_in,
                   color: Colors.deepPurple),
               title: const Text('Rekap & Ekspor Follow-Up'),
-              subtitle: Text('$rekapCount RS terpilih • JPG / PDF'),
+              subtitle: Text('$_rekapCount RS terpilih • JPG / PDF'),
               onTap: () => _openRekapManagerSheet(fromDrawer: true),
-            ),
-            const Divider(),
-            ListTile(
-              leading: const Icon(Icons.info_outline, color: Colors.blueGrey),
-              title: const Text('Tentang Aplikasi'),
-              subtitle: const Text('v2.0.0 • Tuwuh Widadi'),
-              onTap: () => _showAboutAppDialog(fromDrawer: true),
             ),
           ],
         ),
       ),
-      body: Column(
-        children: [
-          // Banner Ringkasan Total Tagihan Belum Tuntas + Tombol Cepat
-          Container(
-            margin: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: Colors.indigo.shade50,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.indigo.shade100),
-            ),
-            child: Row(
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : IndexedStack(
+              index: _currentTab,
               children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${baseScope.length} Akun Belum Tuntas',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.indigo,
-                        ),
-                      ),
-                      Text(
-                        formatRupiah(totalTagihanScope),
-                        style: TextStyle(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.red.shade800,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                FilledButton.tonalIcon(
-                  icon: const Icon(Icons.cloud_download, size: 18),
-                  label: const Text('OneDrive', style: TextStyle(fontSize: 12)),
-                  onPressed: _syncFromOneDrive,
-                ),
-                const SizedBox(width: 6),
-                OutlinedButton.icon(
-                  icon: const Icon(Icons.download, size: 18),
-                  label: const Text('.XLSX', style: TextStyle(fontSize: 12)),
-                  onPressed: _exportBackupExcel,
-                ),
+                _buildBelumTuntasTab(),
+                _buildAllRsTab(),
+                _buildHistoriDepoTab(),
+                _buildNoPengirimTab(),
               ],
             ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _currentTab,
+        onDestinationSelected: (idx) {
+          setState(() => _currentTab = idx);
+          _applyFilter();
+        },
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.pending_actions_outlined),
+            selectedIcon: Icon(Icons.pending_actions),
+            label: 'Belum Tuntas',
           ),
-
-          // Kotak Pencarian
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
-            child: TextField(
-              controller: _searchCtrl,
-              onChanged: (_) => _applyFilter(),
-              decoration: InputDecoration(
-                hintText:
-                    'Cari ID/Kode, Nama Toko, Upline, Penjab, Jadwal, atau Catatan...',
-                prefixIcon: const Icon(Icons.search),
-                border: const OutlineInputBorder(),
-                isDense: true,
-                suffixIcon: _searchCtrl.text.isNotEmpty
-                    ? IconButton(
-                        icon: const Icon(Icons.clear),
-                        onPressed: () {
-                          _searchCtrl.clear();
-                          _applyFilter();
-                        },
-                      )
-                    : null,
-              ),
-            ),
+          NavigationDestination(
+            icon: Icon(Icons.store_outlined),
+            selectedIcon: Icon(Icons.store),
+            label: 'Data All RS',
           ),
-
-          // Kotak Filter Upline
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-            child: InkWell(
-              onTap: _allData.isEmpty ? null : _showUplineFilterDialog,
-              borderRadius: BorderRadius.circular(4),
-              child: InputDecorator(
-                decoration: InputDecoration(
-                  prefixIcon: Icon(
-                    Icons.account_tree_outlined,
-                    color: _selectedUpline != null ? Colors.indigo : null,
-                  ),
-                  border: const OutlineInputBorder(),
-                  isDense: true,
-                  filled: _selectedUpline != null,
-                  fillColor:
-                      _selectedUpline != null ? Colors.indigo.shade50 : null,
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  suffixIcon: _selectedUpline != null
-                      ? IconButton(
-                          icon: const Icon(Icons.clear, size: 20),
-                          tooltip: 'Hapus Filter Upline',
-                          onPressed: () {
-                            setState(() => _selectedUpline = null);
-                            _applyFilter();
-                          },
-                        )
-                      : const Icon(Icons.arrow_drop_down),
-                ),
-                child: Text(
-                  _selectedUpline == null
-                      ? 'Filter Upline: Semua Upline'
-                      : _selectedUpline!.isEmpty
-                          ? 'Upline: (Tanpa Upline)'
-                          : 'Upline: $_selectedUpline${uplineName.isNotEmpty ? " • $uplineName" : ""}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: _selectedUpline != null
-                        ? FontWeight.bold
-                        : FontWeight.normal,
-                    color: _selectedUpline != null
-                        ? Colors.indigo.shade900
-                        : Colors.black87,
-                  ),
-                ),
-              ),
-            ),
+          NavigationDestination(
+            icon: Icon(Icons.receipt_long_outlined),
+            selectedIcon: Icon(Icons.receipt_long),
+            label: 'Histori Depo',
           ),
-
-          // Filter Chips Ringkas
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              children: [
-                FilterChip(
-                  label: Text('Semua (${baseScope.length})'),
-                  selected: !_onlyHasNote && !_onlySuspended && !_onlyInRekap,
-                  onSelected: (_) {
-                    _onlyHasNote = false;
-                    _onlySuspended = false;
-                    _onlyInRekap = false;
-                    _applyFilter();
-                  },
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text('Masuk Rekap ($rekapCount)'),
-                  selected: _onlyInRekap,
-                  selectedColor: Colors.teal.shade100,
-                  onSelected: (v) {
-                    _onlyInRekap = v;
-                    _applyFilter();
-                  },
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text('Janji Bayar / Catatan ($notedCount)'),
-                  selected: _onlyHasNote,
-                  selectedColor: Colors.amber.shade100,
-                  onSelected: (v) {
-                    _onlyHasNote = v;
-                    _applyFilter();
-                  },
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text('Suspend ($suspendCount)'),
-                  selected: _onlySuspended,
-                  selectedColor: Colors.red.shade100,
-                  onSelected: (v) {
-                    _onlySuspended = v;
-                    _applyFilter();
-                  },
-                ),
-              ],
-            ),
-          ),
-          const Divider(height: 8),
-
-          // Daftar RS Belum Tuntas
-          Expanded(
-            child: _isLoading
-                ? const Center(child: CircularProgressIndicator())
-                : _filteredData.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text(
-                                'Belum ada data Tagihan Belum Tuntas.\nAmbil langsung dari OneDrive atau impor file Excel lokal.',
-                                textAlign: TextAlign.center,
-                              ),
-                              const SizedBox(height: 14),
-                              Wrap(
-                                spacing: 10,
-                                runSpacing: 8,
-                                alignment: WrapAlignment.center,
-                                children: [
-                                  FilledButton.icon(
-                                    icon: const Icon(Icons.cloud_download),
-                                    label: const Text('Sync OneDrive'),
-                                    onPressed: _syncFromOneDrive,
-                                  ),
-                                  FilledButton.tonalIcon(
-                                    icon: const Icon(Icons.upload_file),
-                                    label: const Text('Impor Data Sekaligus'),
-                                    onPressed: () => _importLocalSpreadsheet(
-                                        fromDrawer: false),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    : ListView.separated(
-                        itemCount: _filteredData.length,
-                        separatorBuilder: (_, __) => const Divider(height: 1),
-                        itemBuilder: (context, index) {
-                          final rs = _filteredData[index];
-                          final note = rs.latestNote;
-                          return ListTile(
-                            onTap: () => _openRsDetail(rs),
-                            title: Row(
-                              children: [
-                                Text(
-                                  rs.kode,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.bold),
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    rs.nama,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                _buildStatusBadges(rs),
-                              ],
-                            ),
-                            subtitle: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Upline: ${rs.kodeUpline.isEmpty ? "-" : rs.kodeUpline}'
-                                  '${rs.namaPemilik.isNotEmpty ? " | Penjab: ${rs.namaPemilik}" : ""}'
-                                  '${rs.tglAktivitas.isNotEmpty ? " | ${rs.tglAktivitas}" : ""}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 12),
-                                ),
-                                const SizedBox(height: 3),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        rs.tagihan > 0
-                                            ? 'Tagihan: ${formatRupiah(rs.tagihan)}'
-                                            : 'Saldo: ${formatRupiah(rs.saldo)}',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          color: rs.tagihan > 0
-                                              ? Colors.red.shade800
-                                              : Colors.green.shade800,
-                                        ),
-                                      ),
-                                    ),
-                                    InkWell(
-                                      onTap: () => _toggleRekapForRs(rs),
-                                      borderRadius: BorderRadius.circular(14),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 8, vertical: 3),
-                                        decoration: BoxDecoration(
-                                          color: rs.isInRekap
-                                              ? Colors.teal.shade700
-                                              : Colors.indigo.shade50,
-                                          borderRadius:
-                                              BorderRadius.circular(14),
-                                          border: Border.all(
-                                            color: rs.isInRekap
-                                                ? Colors.teal.shade700
-                                                : Colors.indigo.shade200,
-                                          ),
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              rs.isInRekap
-                                                  ? Icons.check
-                                                  : Icons.add,
-                                              size: 13,
-                                              color: rs.isInRekap
-                                                  ? Colors.white
-                                                  : Colors.indigo,
-                                            ),
-                                            const SizedBox(width: 3),
-                                            Text(
-                                              rs.isInRekap
-                                                  ? 'Rekap'
-                                                  : '+ Rekap',
-                                              style: TextStyle(
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.bold,
-                                                color: rs.isInRekap
-                                                    ? Colors.white
-                                                    : Colors.indigo,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                if (note != null)
-                                  Container(
-                                    margin: const EdgeInsets.only(top: 4),
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 8, vertical: 3),
-                                    decoration: BoxDecoration(
-                                      color: Colors.amber.shade100,
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Text(
-                                      note.janjiBayarDate.isNotEmpty
-                                          ? '📌 ${note.statusFollowup} (${note.janjiBayarDate}): ${note.catatan}'
-                                          : '📌 ${note.statusFollowup}: ${note.catatan}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: Colors.brown.shade900,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
+          NavigationDestination(
+            icon: Icon(Icons.contact_phone_outlined),
+            selectedIcon: Icon(Icons.contact_phone),
+            label: 'No. Pengirim',
           ),
         ],
       ),
