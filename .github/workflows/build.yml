@@ -1,3 +1,100 @@
+name: Build APK Cek Tagihan RS (OneDrive)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository (dengan riwayat commit)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 25
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Bersihkan Nama File & Generate Versi + Log Otomatis
+        env:
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          python3 - << 'PY'
+          import os, subprocess
+          from datetime import datetime, timezone, timedelta
+
+          for root, dirs, files in os.walk('.', topdown=False):
+              if '.git' in root.split(os.sep):
+                  continue
+              for name in files + dirs:
+                  stripped = name.strip()
+                  if stripped and stripped != name:
+                      os.rename(os.path.join(root, name), os.path.join(root, stripped))
+
+          try:
+              raw_log = subprocess.check_output(
+                  ['git', 'log', '-n', '20', '--pretty=format:• [%ad] %s', '--date=short'],
+                  text=True
+              ).strip()
+          except Exception:
+              raw_log = ''
+
+          if not raw_log:
+              raw_log = '• Pembaruan aplikasi Cek Tagihan RS'
+
+          safe_log = raw_log.replace("'''", "' ' '")
+
+          run_num = os.environ.get('RUN_NUM', '1')
+          ver_name = f'1.4.{run_num}'
+          wib = timezone(timedelta(hours=7))
+          build_time = datetime.now(wib).strftime('%d/%m/%Y %H:%M WIB')
+
+          os.makedirs('lib/services', exist_ok=True)
+          dart_code = f"""class BuildInfo {{
+            static const String versionName = '{ver_name}';
+            static const String buildNumber = '{run_num}';
+            static const String fullVersion = 'v{ver_name} (Build {run_num})';
+            static const String buildDate = '{build_time}';
+            static const String changelog = r'''{safe_log}''';
+          }}
+          """
+          with open('lib/services/build_info.dart', 'w', encoding='utf-8') as f:
+              f.write(dart_code)
+
+          print(f'Generated BuildInfo: v{ver_name} ({build_time})')
+          PY
+
+      - name: Bangkitkan Kerangka Android tanpa Menimpa lib/
+        run: |
+          mkdir -p /tmp/backup_src
+          cp -r lib /tmp/backup_src/lib
+          cp pubspec.yaml /tmp/backup_src/pubspec.yaml
+          rm -rf android
+          flutter create --org com.newlabelstore --platforms=android .
+          rm -rf lib
+          cp -r /tmp/backup_src/lib lib
+          cp /tmp/backup_src/pubspec.yaml pubspec.yaml
+
+      - name: Konfigurasi Gradle (SDK 36 & ApplicationId Terpisah)
+        run: |
+          GRADLE_KTS="android/app/build.gradle.kts"
+          if [ -f "$GRADLE_KTS" ]; then
+            sed -i 's/compileSdk = .*/compileSdk = 36/' "$GRADLE_KTS"
+            sed -i 's/minSdk = .*/minSdk = 24/' "$GRADLE_KTS"
+            sed -i 's/targetSdk = .*/targetSdk = 35/' "$GRADLE_KTS"
+            sed -i 's/applicationId = ".*"/applicationId = "com.newlabelstore.cek_tagihan_rs_onedrive"/' "$GRADLE_KTS"
+          fi
+
       - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
@@ -257,3 +354,14 @@
           }
           EOF
           } > "$MAIN_KT"
+
+      - name: Unduh Dependensi & Build APK Release
+        run: |
+          flutter pub get
+          flutter build apk --release --build-name=1.4.${{ github.run_number }} --build-number=${{ github.run_number }}
+
+      - name: Upload APK Hasil Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cek-Tagihan-RS-OneDrive-v1.4.${{ github.run_number }}
+          path: build/app/outputs/flutter-apk/app-release.apk
