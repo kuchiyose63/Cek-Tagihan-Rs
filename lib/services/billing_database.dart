@@ -419,7 +419,7 @@ class BillingDbHelper {
             h.contains('waktu') ||
             h.contains('tgl depo'));
 
-        // A. DETEKSI SHEET PENGIRIM (DIPRIORITASKAN BILA NAMA SHEET MENGANDUNG "PENGIRIM")
+        // A. DETEKSI SHEET PENGIRIM
         final isSenderSheet = sheetNameUpper.contains('PENGIRIM') ||
             (hasPengirimCol && !hasSaldoOrLimit && !hasJumlahOrNominal);
 
@@ -530,6 +530,7 @@ class BillingDbHelper {
               final isPenarikan = jumlah < 0 ||
                   ketUpper.contains('TARIK') ||
                   ketUpper.contains('PENARIKAN') ||
+                  ketUpper.contains('TRANSFER KE') ||
                   ketUpper.contains('BATAL') ||
                   ketUpper.contains('KOREKSI');
 
@@ -764,6 +765,7 @@ class BillingDbHelper {
         .toList();
   }
 
+  // HANYA 20 MUTASI DEPOSIT MASUK TERAKHIR UNTUK RIWAYAT MUTASI DEPOSIT RS
   Future<List<DepositMutation>> getDepositsForRs(String kodeRs) async {
     final db = await instance.database;
     final rsRows = await db.query('resellers', columns: ['kode', 'nama']);
@@ -774,9 +776,10 @@ class BillingDbHelper {
 
     final maps = await db.query(
       'deposits',
-      where: 'kode_rs = ?',
+      where: 'kode_rs = ? AND is_penarikan = 0 AND jumlah > 0',
       whereArgs: [kodeRs.toUpperCase()],
-      orderBy: 'id DESC',
+      orderBy: 'tanggal_iso DESC, id ASC',
+      limit: 20,
     );
     return maps.map((m) {
       final k = m['kode_rs'].toString().toUpperCase();
@@ -787,7 +790,7 @@ class BillingDbHelper {
         tanggal: m['tanggal'].toString(),
         jumlah: (m['jumlah'] as int?) ?? 0,
         keterangan: m['keterangan'].toString(),
-        isPenarikan: (m['is_penarikan'] as int?) == 1,
+        isPenarikan: false,
       );
     }).toList();
   }
