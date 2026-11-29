@@ -97,7 +97,7 @@ jobs:
             sed -i 's/applicationId = ".*"/applicationId = "com.newlabelstore.cek_tagihan_rs_onedrive"/' "$GRADLE_KTS"
           fi
 
-            - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
+       - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
