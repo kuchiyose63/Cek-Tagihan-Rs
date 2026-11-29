@@ -86,7 +86,9 @@ class SpreadsheetParser {
   }
 
   static String normalizePhone(String raw) {
-    var digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.contains('@')) return '';
+    var digits = trimmed.replaceAll(RegExp(r'[^0-9]'), '');
     if (digits.isEmpty) return '';
     if (digits.startsWith('62')) {
       digits = '0${digits.substring(2)}';
@@ -97,7 +99,7 @@ class SpreadsheetParser {
   }
 
   // ==========================================================================
-  // UNDUH FILE EXCEL DARI ONEDRIVE
+  // UNDUH FILE EXCEL DARI ONEDRIVE (MENDUKUNG FORMAT BARU 1drv.ms/x/c/...)
   // ==========================================================================
   static String _toOneDriveShareApiUrl(String shareUrl) {
     final trimmed = shareUrl.trim();
@@ -112,6 +114,146 @@ class SpreadsheetParser {
     return Uint8List.fromList(chunks);
   }
 
+  static Future<String?> _fetchBadgerToken(HttpClient client) async {
+    try {
+      final req = await client
+          .postUrl(Uri.parse('https://api.badger.store.core.windows.net/v1.0/token'))
+          .timeout(const Duration(seconds: 12));
+      req.headers.contentType = ContentType.json;
+      req.write('{"appId":"5cbed6ac-a083-4e14-b191-b4ba07653de2"}');
+      final res = await req.close().timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final body = await utf8.decoder.bind(res).join();
+        final data = jsonDecode(body);
+        if (data is Map && data['token'] != null) {
+          return data['token'].toString();
+        }
+      } else {
+        await res.drain<void>();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Uri _forceDirectDownloadUri(Uri uri) {
+    final host = uri.host.toLowerCase();
+    final path = uri.path;
+
+    // Format SharePoint-migrated OneDrive (/personal/<cid>/_layouts/15/Doc.aspx)
+    if (path.toLowerCase().contains('/_layouts/15/doc.aspx')) {
+      final newPath = path.replaceAll(
+        RegExp(r'/_layouts/15/doc\.aspx', caseSensitive: false),
+        '/_layouts/15/download.aspx',
+      );
+      return uri.replace(path: newPath);
+    }
+
+    // Format onedrive.live.com viewer (view.aspx / edit.aspx / redir)
+    if (host.contains('onedrive.live.com')) {
+      var newPath = path;
+      if (newPath.toLowerCase().endsWith('/view.aspx') ||
+          newPath.toLowerCase().endsWith('/edit.aspx')) {
+        newPath = newPath.replaceAll(
+          RegExp(r'/(view|edit)\.aspx$', caseSensitive: false),
+          '/download.aspx',
+        );
+      }
+      final qp = Map<String, String>.from(uri.queryParameters);
+      qp['download'] = '1';
+      return uri.replace(path: newPath, queryParameters: qp);
+    }
+
+    return uri;
+  }
+
+  static String? _extractDownloadUrlFromHtml(String html) {
+    final patterns = <RegExp>[
+      RegExp(r'"@content\.downloadUrl"\s*:\s*"([^"]+)"'),
+      RegExp(r'"downloadUrl"\s*:\s*"([^"]+)"'),
+      RegExp(r'"FileGetUrl"\s*:\s*"([^"]+)"'),
+      RegExp(r'"download"\s*:\s*"(https:[^"]+)"'),
+    ];
+    for (final pat in patterns) {
+      final m = pat.firstMatch(html);
+      if (m != null && m.group(1) != null) {
+        var u = m.group(1)!;
+        u = u
+            .replaceAll(r'\u0026', '&')
+            .replaceAll(r'\u003d', '=')
+            .replaceAll(r'\u002f', '/')
+            .replaceAll(r'\/', '/')
+            .replaceAll('&amp;', '&');
+        if (u.startsWith('http')) return u;
+      }
+    }
+    return null;
+  }
+
+  static Future<Uint8List> _downloadWithRedirects(
+    HttpClient client,
+    Uri startUri, {
+    Map<String, String>? extraHeaders,
+    bool forceDownloadParam = true,
+  }) async {
+    var currentUri =
+        forceDownloadParam ? _forceDirectDownloadUri(startUri) : startUri;
+    final cookies = <Cookie>[];
+
+    for (int hop = 0; hop < 10; hop++) {
+      final req =
+          await client.getUrl(currentUri).timeout(const Duration(seconds: 20));
+      req.followRedirects = false;
+      if (extraHeaders != null) {
+        extraHeaders.forEach((k, v) => req.headers.set(k, v));
+      }
+      if (cookies.isNotEmpty) {
+        req.cookies.addAll(cookies);
+      }
+
+      final res = await req.close().timeout(const Duration(seconds: 20));
+      if (res.cookies.isNotEmpty) {
+        cookies.addAll(res.cookies);
+      }
+
+      final status = res.statusCode;
+      final loc = res.headers.value(HttpHeaders.locationHeader);
+      if (status >= 300 && status < 400 && loc != null && loc.isNotEmpty) {
+        await res.drain<void>();
+        var nextUri = currentUri.resolve(loc);
+        if (forceDownloadParam) {
+          nextUri = _forceDirectDownloadUri(nextUri);
+        }
+        currentUri = nextUri;
+        continue;
+      }
+
+      final bytes = await _readResponseBytes(res);
+      if (status == 200 && bytes.length > 200 && !_looksLikeHtml(bytes)) {
+        return bytes;
+      }
+
+      // Jika masih berupa halaman HTML, coba ekstrak URL unduhan di dalam HTML
+      if (_looksLikeHtml(bytes)) {
+        final htmlText = utf8.decode(bytes, allowMalformed: true);
+        final embeddedUrl = _extractDownloadUrlFromHtml(htmlText);
+        if (embeddedUrl != null) {
+          final directUri = Uri.parse(embeddedUrl);
+          if (directUri.toString() != currentUri.toString()) {
+            currentUri = directUri;
+            forceDownloadParam = false;
+            continue;
+          }
+        }
+      }
+
+      throw Exception(
+        'HTTP $status dari ${currentUri.host}${currentUri.path}',
+      );
+    }
+
+    throw Exception('Terlalu banyak pengalihan (redirect) dari OneDrive.');
+  }
+
   static Future<Uint8List> downloadExcelFromOneDrive(String url) async {
     final cleanUrl = url.trim();
     if (cleanUrl.isEmpty) {
@@ -122,70 +264,56 @@ class SpreadsheetParser {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 20);
     client.userAgent =
-        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36';
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+    String lastErr = '';
     try {
-      // 1. Coba Microsoft Shares API terlebih dahulu
-      try {
-        final apiUri = Uri.parse(_toOneDriveShareApiUrl(cleanUrl));
-        final apiReq =
-            await client.getUrl(apiUri).timeout(const Duration(seconds: 20));
-        apiReq.followRedirects = true;
-        final apiRes =
-            await apiReq.close().timeout(const Duration(seconds: 20));
-        final apiBytes = await _readResponseBytes(apiRes);
-        if (apiRes.statusCode == 200 &&
-            apiBytes.length > 200 &&
-            !_looksLikeHtml(apiBytes)) {
-          return apiBytes;
-        }
-      } catch (_) {}
-
-      // 2. Fallback: ikuti redirect HTTP dari 1drv.ms dengan cookie
-      var currentUri = Uri.parse(cleanUrl);
-      if (currentUri.host.contains('onedrive.live.com') &&
-          !currentUri.queryParameters.containsKey('download')) {
-        final qp = Map<String, String>.from(currentUri.queryParameters);
-        qp['download'] = '1';
-        currentUri = currentUri.replace(queryParameters: qp);
-      }
-
-      final cookies = <Cookie>[];
-      for (int hop = 0; hop < 8; hop++) {
-        final req = await client
-            .getUrl(currentUri)
-            .timeout(const Duration(seconds: 20));
-        req.followRedirects = false;
-        if (cookies.isNotEmpty) {
-          req.cookies.addAll(cookies);
-        }
-
-        final res = await req.close().timeout(const Duration(seconds: 20));
-        if (res.cookies.isNotEmpty) {
-          cookies.addAll(res.cookies);
-        }
-
-        final status = res.statusCode;
-        final loc = res.headers.value(HttpHeaders.locationHeader);
-        if (status >= 300 && status < 400 && loc != null && loc.isNotEmpty) {
-          await res.drain<void>();
-          currentUri = currentUri.resolve(loc);
-          continue;
-        }
-
-        final bytes = await _readResponseBytes(res);
-        if (status != 200) {
-          throw Exception('Server OneDrive merespons HTTP $status.');
-        }
-        if (_looksLikeHtml(bytes)) {
-          throw Exception(
-            'OneDrive mengembalikan halaman web, bukan file Excel. Pastikan izin link diatur ke "Anyone with the link can view".',
+      // 1. Jalur Microsoft Shares API + Badger Anonymous Token (mendukung 1drv.ms/x/c/...)
+      final apiUri = Uri.parse(_toOneDriveShareApiUrl(cleanUrl));
+      final badgerToken = await _fetchBadgerToken(client);
+      if (badgerToken != null && badgerToken.isNotEmpty) {
+        try {
+          return await _downloadWithRedirects(
+            client,
+            apiUri,
+            extraHeaders: <String, String>{
+              'Authorization': 'Badger $badgerToken',
+              'Prefer': 'autoredeem',
+            },
+            forceDownloadParam: false,
           );
+        } catch (e) {
+          lastErr = e.toString();
         }
-        return bytes;
       }
 
-      throw Exception('Terlalu banyak pengalihan (redirect) dari OneDrive.');
+      // 2. Jalur Microsoft Shares API tanpa token
+      try {
+        return await _downloadWithRedirects(
+          client,
+          apiUri,
+          extraHeaders: const <String, String>{'Prefer': 'autoredeem'},
+          forceDownloadParam: false,
+        );
+      } catch (e) {
+        lastErr = e.toString();
+      }
+
+      // 3. Jalur redirect langsung dengan transformasi download=1 / download.aspx
+      try {
+        return await _downloadWithRedirects(
+          client,
+          Uri.parse(cleanUrl),
+          forceDownloadParam: true,
+        );
+      } catch (e) {
+        lastErr = e.toString();
+      }
+
+      throw Exception(
+        'Gagal mengunduh file Excel dari OneDrive ($lastErr). '
+        'Coba salin ulang link dari tombol "Share -> Copy link" di OneDrive lalu simpan di menu OneDrive.',
+      );
     } finally {
       client.close(force: true);
     }
@@ -194,13 +322,14 @@ class SpreadsheetParser {
   static bool _looksLikeHtml(Uint8List bytes) {
     if (bytes.length < 20) return false;
     if (bytes[0] == 0x50 && bytes[1] == 0x4B) return false;
-    final sample = bytes.sublist(0, bytes.length > 300 ? 300 : bytes.length);
+    final sample = bytes.sublist(0, bytes.length > 400 ? 400 : bytes.length);
     final head =
         utf8.decode(sample, allowMalformed: true).trimLeft().toLowerCase();
     final lt = String.fromCharCode(60);
     return head.startsWith('$lt!doctype') ||
         head.startsWith('${lt}html') ||
-        head.contains('${lt}head');
+        head.contains('${lt}head') ||
+        head.contains('${lt}script');
   }
 
   // ==========================================================================
@@ -267,7 +396,7 @@ class SpreadsheetParser {
       final siClose = '$lt/si$gt';
       int pos = 0;
       int guard = 0;
-      while (guard++ < 300000) {
+      while (guard++ < 500000) {
         final s = ssXml.indexOf(siOpen, pos);
         if (s == -1) break;
         final e = ssXml.indexOf(siClose, s);
@@ -341,7 +470,7 @@ class SpreadsheetParser {
       }
     }
 
-    // 3. Parse setiap worksheet
+    // 3. Parse setiap worksheet (batas 150.000 baris agar sheet Pengirim besar terbaca penuh)
     final Map<String, dynamic> result = {};
     for (int i = 0; i < sheetNames.length; i++) {
       final wsFile = fileMap[sheetPaths[i]];
@@ -375,7 +504,7 @@ class SpreadsheetParser {
     int rowGuard = 0;
     int emptyStreak = 0;
 
-    while (rowGuard++ < 35000) {
+    while (rowGuard++ < 150000) {
       final rStart = xml.indexOf(rowOpen, pos);
       if (rStart == -1) break;
       final rTagEnd = xml.indexOf(gt, rStart);
@@ -458,7 +587,7 @@ class SpreadsheetParser {
 
       if (maxCol == -1) {
         emptyStreak++;
-        if (emptyStreak > 40) break;
+        if (emptyStreak > 100) break;
         continue;
       }
 
@@ -552,10 +681,11 @@ class SpreadsheetParser {
       if (rows.length < 2) continue;
       final headLower = rows.first.map((e) => e.toLowerCase().trim()).toList();
       final idxNo = headLower.indexWhere((h) =>
-          h.contains('pengirim') ||
-          h.contains('nomor') ||
-          h == 'hp' ||
-          h == 'no hp');
+          h != 'tipe pengirim' &&
+          (h.contains('pengirim') ||
+              h.contains('nomor') ||
+              h == 'hp' ||
+              h == 'no hp'));
       final idxKd = headLower.indexWhere(
           (h) => h.contains('kode') || h == 'id' || h.contains('id rs'));
       if (idxNo >= 0 && idxKd >= 0) {
@@ -563,7 +693,7 @@ class SpreadsheetParser {
           if (idxKd >= r.length || idxNo >= r.length) continue;
           final k = r[idxKd].trim().toUpperCase();
           final p = normalizePhone(r[idxNo]);
-          if (k.isNotEmpty && p.startsWith('08') && p.length >= 9) {
+          if (k.isNotEmpty && p.startsWith('0') && p.length >= 8) {
             extraPhones.putIfAbsent(k, () => []);
             if (!extraPhones[k]!.contains(p)) extraPhones[k]!.add(p);
           }
