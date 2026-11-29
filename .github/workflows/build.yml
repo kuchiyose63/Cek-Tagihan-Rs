@@ -1,8 +1,6 @@
 name: Build APK Cek Tagihan RS (OneDrive)
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -97,7 +95,7 @@ jobs:
             sed -i 's/applicationId = ".*"/applicationId = "com.newlabelstore.cek_tagihan_rs_onedrive"/' "$GRADLE_KTS"
           fi
 
-       - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
+      - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
@@ -207,13 +205,11 @@ jobs:
                       throw Exception("Link OneDrive masih kosong. Silakan atur link terlebih dahulu.")
                   }
 
-                  // Jalur 1: Coba API Shares v1.0 langsung (cepat < 2 detik jika link mendukung)
                   try {
                       val apiBytes = fetchBytesWithRedirects(buildSharesApiUrl(cleanUrl))
                       if (isZipXlsx(apiBytes)) return apiBytes
                   } catch (_: Exception) {}
 
-                  // Jalur 2: Buka halaman OneDrive via WebView latar belakang & tangkap URL download asli
                   return downloadViaHiddenWebView(cleanUrl, mainHandler)
               }
 
@@ -278,7 +274,6 @@ jobs:
                                   val current = url ?: return
                                   val low = current.lowercase()
 
-                                  // Jika sudah masuk ke onedrive.live.com, coba alihkan ke URL download langsung
                                   if (low.contains("onedrive.live.com") && !low.contains("download")) {
                                       val directUrl = when {
                                           current.contains("edit.aspx?") -> current.replaceFirst("edit.aspx?", "download.aspx?")
@@ -291,7 +286,6 @@ jobs:
                                       return
                                   }
 
-                                  // Atau klik otomatis tombol Download di halaman viewer OneDrive
                                   view?.evaluateJavascript(
                                       """
                                       (function() {
