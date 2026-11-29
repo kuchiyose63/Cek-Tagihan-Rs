@@ -251,10 +251,12 @@ class BillingDbHelper {
       final jadwal = _cell(row, idxJadwal);
       final ket = _cell(row, idxKet);
 
-      bool isSuspend =
-          idxSuspend >= 0 ? SpreadsheetParser.isTruthy(_cell(row, idxSuspend)) : false;
-      bool isAktif =
-          idxAktif >= 0 ? SpreadsheetParser.isTruthy(_cell(row, idxAktif)) : true;
+      bool isSuspend = idxSuspend >= 0
+          ? SpreadsheetParser.isTruthy(_cell(row, idxSuspend))
+          : false;
+      bool isAktif = idxAktif >= 0
+          ? SpreadsheetParser.isTruthy(_cell(row, idxAktif))
+          : true;
       if (ket.toUpperCase().contains('SUSPEND')) isSuspend = true;
       if (ket.toUpperCase().contains('NONAKTIF') ||
           ket.toUpperCase().contains('NON AKTIF')) {
@@ -374,7 +376,6 @@ class BillingDbHelper {
         final rows = entry.value;
         if (rows.length < 2) continue;
 
-        // Cari baris header utama di sheet (dalam 5 baris pertama)
         int headerIdx = 0;
         for (int r = 0; r < rows.length && r < 5; r++) {
           final joined = rows[r].join(' ').toLowerCase();
@@ -415,7 +416,8 @@ class BillingDbHelper {
         if ((sheetNameUpper.contains('PENGIRIM') || hasPengirimCol) &&
             !hasSaldoOrLimit &&
             !hasJumlahOrNominal) {
-          int idxTipe = lower.indexWhere((h) => h.contains('tipe') || h == 'jenis');
+          int idxTipe =
+              lower.indexWhere((h) => h.contains('tipe') || h == 'jenis');
           int idxNomor = lower.indexWhere((h) =>
               h.contains('pengirim') ||
               h.contains('nomor') ||
@@ -437,7 +439,8 @@ class BillingDbHelper {
             final seen = <String>{};
 
             for (final row in rows.skip(headerIdx + 1)) {
-              final tipe = idxTipe >= 0 ? _cell(row, idxTipe).toUpperCase() : 'HP';
+              final tipe =
+                  idxTipe >= 0 ? _cell(row, idxTipe).toUpperCase() : 'HP';
               if (tipe == 'YM') continue;
               final rawNum = _cell(row, idxNomor);
               final phone = SpreadsheetParser.normalizePhone(rawNum);
@@ -497,8 +500,8 @@ class BillingDbHelper {
                   SpreadsheetParser.formatDisplayDate(rawTgl, dt);
               final isoTgl = dt != null ? dt.toIso8601String() : '';
 
-              final jumlah = SpreadsheetParser.parseOtomaxNumber(
-                  _cell(row, idxJumlah));
+              final jumlah =
+                  SpreadsheetParser.parseOtomaxNumber(_cell(row, idxJumlah));
               if (jumlah == 0) continue;
 
               final ket = _cell(row, idxKet);
@@ -529,7 +532,6 @@ class BillingDbHelper {
             sheetNameUpper.contains('RESELLER') ||
             sheetNameUpper.contains('MASTER') ||
             hasSaldoOrLimit) {
-          // Lewati jika sheet ini murni sheet Belum Tuntas yang sudah diproses di atas
           if (parsedBt != null &&
               parsedBt.sourceSheet == entry.key &&
               rows.first.join(' ').toUpperCase().contains('BELUM TUNTAS')) {
@@ -552,21 +554,23 @@ class BillingDbHelper {
                   !h.contains('penjab')));
           int idxUpline = lower.indexWhere((h) => h.contains('upline'));
           int idxPemilik = lower.indexWhere((h) =>
-              h.contains('pemilik') || h.contains('penjab') || h.contains('pic'));
-          int idxJadwal = lower.indexWhere((h) =>
-              h.contains('jadwal') || h.contains('kategori'));
-          int idxKet = lower.indexWhere((h) =>
-              h.contains('keterangan') || h == 'ket');
+              h.contains('pemilik') ||
+              h.contains('penjab') ||
+              h.contains('pic'));
+          int idxJadwal = lower.indexWhere(
+              (h) => h.contains('jadwal') || h.contains('kategori'));
+          int idxKet =
+              lower.indexWhere((h) => h.contains('keterangan') || h == 'ket');
           int idxAktif = lower.indexWhere((h) => h == 'aktif');
-          int idxSuspend = lower.indexWhere(
-              (h) => h == 'sus' || h.contains('suspend'));
+          int idxSuspend =
+              lower.indexWhere((h) => h == 'sus' || h.contains('suspend'));
           int idxAktivitas = lower.indexWhere((h) =>
               h.contains('aktivitas') ||
               h.contains('aktif terakhir') ||
               h.contains('tgl'));
           int idxLimit = lower.indexWhere((h) => h.contains('limit'));
-          int idxSaldo = lower.indexWhere((h) =>
-              h == 'saldo' || h.contains('sisa saldo'));
+          int idxSaldo =
+              lower.indexWhere((h) => h == 'saldo' || h.contains('sisa saldo'));
 
           if (idxKode >= 0 && (idxNama >= 0 || idxSaldo >= 0)) {
             await txn.delete('resellers');
@@ -975,8 +979,8 @@ class BillingDbHelper {
     final db = await instance.database;
     final rsRows =
         await db.query('resellers', columns: ['kode', 'nama', 'tagihan']);
-    final btRows =
-        await db.query('belum_tuntas_items', columns: ['kode', 'nama', 'tagihan']);
+    final btRows = await db
+        .query('belum_tuntas_items', columns: ['kode', 'nama', 'tagihan']);
 
     final nameMap = <String, String>{};
     final tagihanMap = <String, int>{};
