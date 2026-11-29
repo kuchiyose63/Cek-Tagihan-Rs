@@ -1,4 +1,4 @@
-name: Build APK Cek Tagihan Rs
+name: Build APK Tagihan RS OneDrive
 
 on:
   push:
@@ -31,17 +31,29 @@ jobs:
       - name: Generate Kerangka Android
         run: flutter create --platforms=android .
 
-      - name: Tambah Izin Internet & Nama Aplikasi ke AndroidManifest
+      - name: Atur Izin Internet, ID Paket Unik & Nama Ikon
         run: |
           python3 -c '
-          import re
-          path = "android/app/src/main/AndroidManifest.xml"
-          content = open(path, encoding="utf-8").read()
+          import os, re
+
+          # 1. Tambah izin INTERNET & ubah nama ikon di layar HP
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          content = open(manifest, encoding="utf-8").read()
           perms = "<uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n    "
           if "android.permission.INTERNET" not in content:
               content = content.replace("<application", perms + "<application", 1)
-          content = re.sub(r"android:label=\"[^\"]*\"", "android:label=\"Cek Tagihan Rs\"", content, count=1)
-          open(path, "w", encoding="utf-8").write(content)
+          content = re.sub(r"android:label=\"[^\"]*\"", "android:label=\"Tagihan RS OneDrive\"", content, count=1)
+          open(manifest, "w", encoding="utf-8").write(content)
+
+          # 2. Ubah applicationId agar bisa diinstal berdampingan dengan versi lama
+          new_id = "com.newlabelstore.cek_tagihan_rs_onedrive"
+          for gradle_path in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
+              if os.path.isfile(gradle_path):
+                  g = open(gradle_path, encoding="utf-8").read()
+                  g = re.sub(r"applicationId\s*=\s*\"[^\"]+\"", f"applicationId = \"{new_id}\"", g)
+                  g = re.sub(r"applicationId\s+\"[^\"]+\"", f"applicationId \"{new_id}\"", g)
+                  open(gradle_path, "w", encoding="utf-8").write(g)
+                  print("Updated applicationId in:", gradle_path)
           '
 
       - name: Sesuaikan compileSdk ke 36
@@ -70,5 +82,5 @@ jobs:
       - name: Upload APK Hasil Build
         uses: actions/upload-artifact@v4
         with:
-          name: Cek-Tagihan-Rs-Release
+          name: Tagihan-RS-OneDrive-Release
           path: build/app/outputs/flutter-apk/app-release.apk
