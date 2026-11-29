@@ -1,640 +1,478 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import '../models/billing_models.dart';
 
+const String kDefaultOneDriveUrl = '';
+
+class ParsedBelumTuntasTable {
+  final List<String> headers;
+  final List<List<String>> rows;
+  final String sourceSheet;
+  final Map<String, List<String>> extraPhoneMap;
+
+  const ParsedBelumTuntasTable({
+    required this.headers,
+    required this.rows,
+    required this.sourceSheet,
+    this.extraPhoneMap = const {},
+  });
+}
+
 class SpreadsheetParser {
-  static bool isTruthy(String val) {
-    final v = val.trim().toLowerCase();
-    return v == '1' ||
-        v == 'true' ||
-        v == 'ya' ||
-        v == 'yes' ||
-        v == 'aktif' ||
-        v == 'y' ||
-        v == 'v' ||
-        v == '✓' ||
-        v == '✔';
-  }
-
-  static int parseOtomaxNumber(String raw) {
-    var s = raw.trim();
-    if (s.isEmpty || s == '-') return 0;
-
-    bool isNeg = false;
-    if (s.startsWith('(') && s.endsWith(')')) {
-      isNeg = true;
-      s = s.substring(1, s.length - 1);
-    }
-    if (s.contains('-')) {
-      isNeg = true;
+  // ==========================================================================
+  // UNDUH FILE .XLSX DARI LINK BERBAGI ONEDRIVE (DENGAN TIMEOUT KETAT)
+  // ==========================================================================
+  static Future<Uint8List> downloadExcelFromOneDrive(String shareUrl) async {
+    final cleanUrl = shareUrl.trim();
+    if (cleanUrl.isEmpty) {
+      throw Exception('Link OneDrive masih kosong. Silakan atur link terlebih dahulu.');
     }
 
-    s = s.replaceAll(RegExp(r'rp', caseSensitive: false), '').trim();
-    s = s.replaceAll(RegExp(r'[.,]00$'), '');
-    final digits = s.replaceAll(RegExp(r'[^0-9]'), '');
-    if (digits.isEmpty) return 0;
-
-    final val = int.tryParse(digits) ?? 0;
-    return isNeg ? -val : val;
-  }
-
-  static DateTime? parseOtomaxDate(String raw) {
-    final s = raw.trim();
-    if (s.isEmpty || s == '-') return null;
-
-    final serial = double.tryParse(s);
-    if (serial != null && serial > 20000 && serial < 90000) {
-      return DateTime(1899, 12, 30).add(Duration(days: serial.floor()));
+    final uri = Uri.tryParse(cleanUrl);
+    if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+      throw Exception('Format URL OneDrive tidak valid.');
     }
 
-    final isoMatch =
-        RegExp(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})').firstMatch(s);
-    if (isoMatch != null) {
-      final y = int.parse(isoMatch.group(1)!);
-      final m = int.parse(isoMatch.group(2)!);
-      final d = int.parse(isoMatch.group(3)!);
-      return DateTime(y, m, d);
-    }
+    final candidates = <Uri>[];
 
-    final dmyMatch =
-        RegExp(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})').firstMatch(s);
-    if (dmyMatch != null) {
-      final d = int.parse(dmyMatch.group(1)!);
-      final m = int.parse(dmyMatch.group(2)!);
-      var y = int.parse(dmyMatch.group(3)!);
-      if (y < 100) y += 2000;
-      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-        return DateTime(y, m, d);
+    // 1. OneDrive Consumer Shares API v1.0 (cocok untuk 1drv.ms & onedrive.live.com)
+    final base64Raw = base64Url.encode(utf8.encode(cleanUrl)).replaceAll('=', '');
+    candidates.add(
+      Uri.parse('https://api.onedrive.com/v1.0/shares/u!$base64Raw/root/content'),
+    );
+
+    // 2. Bangun variasi URL direct download dari link asli
+    candidates.addAll(_buildDirectDownloadCandidates(uri));
+
+    // 3. Jika shortlink (1drv.ms), ikuti redirect terlebih dahulu untuk dapat URL penuh
+    if (uri.host.toLowerCase().contains('1drv.ms')) {
+      final resolved = await _resolveRedirectUri(uri);
+      if (resolved != null && resolved.toString() != uri.toString()) {
+        final resolvedB64 = base64Url
+            .encode(utf8.encode(resolved.toString()))
+            .replaceAll('=', '');
+        candidates.add(
+          Uri.parse(
+              'https://api.onedrive.com/v1.0/shares/u!$resolvedB64/root/content'),
+        );
+        candidates.addAll(_buildDirectDownloadCandidates(resolved));
       }
     }
 
-    return DateTime.tryParse(s);
-  }
+    final seen = <String>{};
+    String lastReason = 'Server OneDrive tidak merespons atau akses ditolak.';
 
-  static String formatDisplayDate(String raw, DateTime? dt) {
-    final trimmed = raw.trim();
-    if (dt == null) return trimmed;
-    final d = dt.day.toString().padLeft(2, '0');
-    final m = dt.month.toString().padLeft(2, '0');
-    final timeMatch = RegExp(r'(\d{1,2}[:.]\d{2})').firstMatch(trimmed);
-    if (timeMatch != null) {
-      return '$d/$m/${dt.year} ${timeMatch.group(1)}';
-    }
-    return '$d/$m/${dt.year}';
-  }
+    for (final candidate in candidates) {
+      final key = candidate.toString();
+      if (seen.contains(key)) continue;
+      seen.add(key);
 
-  static String normalizePhone(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty || trimmed.contains('@')) return '';
-    var digits = trimmed.replaceAll(RegExp(r'[^0-9]'), '');
-    if (digits.isEmpty) return '';
-    if (digits.startsWith('62')) {
-      digits = '0${digits.substring(2)}';
-    } else if (digits.startsWith('8')) {
-      digits = '0$digits';
-    }
-    return digits;
-  }
-
-  // ==========================================================================
-  // UNDUH FILE EXCEL DARI ONEDRIVE (MENDUKUNG FORMAT BARU 1drv.ms/x/c/...)
-  // ==========================================================================
-  static String _toOneDriveShareApiUrl(String shareUrl) {
-    final trimmed = shareUrl.trim();
-    final b64 = base64Url.encode(utf8.encode(trimmed)).replaceAll('=', '');
-    return 'https://api.onedrive.com/v1.0/shares/u!$b64/root/content';
-  }
-
-  static Future<Uint8List> _readResponseBytes(HttpClientResponse res) async {
-    final chunks = await res
-        .fold<List<int>>(<int>[], (prev, element) => prev..addAll(element))
-        .timeout(const Duration(seconds: 25));
-    return Uint8List.fromList(chunks);
-  }
-
-  static Future<String?> _fetchBadgerToken(HttpClient client) async {
-    try {
-      final req = await client
-          .postUrl(Uri.parse('https://api.badger.store.core.windows.net/v1.0/token'))
-          .timeout(const Duration(seconds: 12));
-      req.headers.contentType = ContentType.json;
-      req.write('{"appId":"5cbed6ac-a083-4e14-b191-b4ba07653de2"}');
-      final res = await req.close().timeout(const Duration(seconds: 12));
-      if (res.statusCode == 200) {
-        final body = await utf8.decoder.bind(res).join();
-        final data = jsonDecode(body);
-        if (data is Map && data['token'] != null) {
-          return data['token'].toString();
+      try {
+        final bytes = await _fetchBytesWithTimeout(candidate);
+        if (_isZipXlsxBytes(bytes)) {
+          return bytes;
         }
-      } else {
-        await res.drain<void>();
+        final snippet = utf8
+            .decode(bytes.take(300).toList(), allowMalformed: true)
+            .toLowerCase();
+        if (snippet.contains('<html') || snippet.contains('<!doctype')) {
+          lastReason =
+              'OneDrive mengembalikan halaman web/login, bukan file Excel (.xlsx). Pastikan izin berbagi diset ke "Siapa saja yang memiliki link dapat melihat" (Anyone with the link).';
+        } else {
+          lastReason = 'File yang diunduh bukan format Excel .xlsx yang valid.';
+        }
+      } on TimeoutException {
+        lastReason =
+            'Koneksi ke OneDrive habis waktu (timeout 12 detik). Periksa jaringan atau status link.';
+      } catch (e) {
+        lastReason = e.toString().replaceFirst('Exception: ', '');
       }
-    } catch (_) {}
-    return null;
-  }
-
-  static Uri _forceDirectDownloadUri(Uri uri) {
-    final host = uri.host.toLowerCase();
-    final path = uri.path;
-
-    // Format SharePoint-migrated OneDrive (/personal/<cid>/_layouts/15/Doc.aspx)
-    if (path.toLowerCase().contains('/_layouts/15/doc.aspx')) {
-      final newPath = path.replaceAll(
-        RegExp(r'/_layouts/15/doc\.aspx', caseSensitive: false),
-        '/_layouts/15/download.aspx',
-      );
-      return uri.replace(path: newPath);
     }
 
-    // Format onedrive.live.com viewer (view.aspx / edit.aspx / redir)
-    if (host.contains('onedrive.live.com')) {
-      var newPath = path;
-      if (newPath.toLowerCase().endsWith('/view.aspx') ||
-          newPath.toLowerCase().endsWith('/edit.aspx')) {
-        newPath = newPath.replaceAll(
-          RegExp(r'/(view|edit)\.aspx$', caseSensitive: false),
-          '/download.aspx',
+    throw Exception(
+      'Gagal mengunduh file Excel dari OneDrive.\n\nPenyebab: $lastReason\n\n'
+      'Alternatif cepat: Unduh file .xlsx lewat browser HP lalu gunakan tombol "Impor Data Sekaligus".',
+    );
+  }
+
+  static List<Uri> _buildDirectDownloadCandidates(Uri uri) {
+    final results = <Uri>[];
+    final host = uri.host.toLowerCase();
+    final str = uri.toString();
+
+    if (host.contains('sharepoint.com')) {
+      // Format SharePoint / OneDrive Personal baru: /:x:/g/personal/.../TOKEN
+      final segments = List<String>.from(uri.pathSegments);
+      if (segments.length >= 5 &&
+          segments[0].startsWith(':') &&
+          segments[2] == 'personal') {
+        final personalUser = segments[3];
+        final shareToken = segments[4];
+        results.add(
+          Uri.https(
+            uri.host,
+            '/personal/$personalUser/_layouts/15/download.aspx',
+            {'share': shareToken},
+          ),
         );
       }
       final qp = Map<String, String>.from(uri.queryParameters);
       qp['download'] = '1';
-      return uri.replace(path: newPath, queryParameters: qp);
+      results.add(uri.replace(queryParameters: qp));
+    } else if (host.contains('onedrive.live.com')) {
+      if (str.contains('redir?')) {
+        results.add(Uri.parse(str.replaceFirst('redir?', 'download?')));
+      }
+      if (str.contains('view.aspx?')) {
+        results.add(Uri.parse(str.replaceFirst('view.aspx?', 'download.aspx?')));
+      }
+      final qp = Map<String, String>.from(uri.queryParameters);
+      qp['download'] = '1';
+      results.add(uri.replace(queryParameters: qp));
+    } else {
+      final qp = Map<String, String>.from(uri.queryParameters);
+      qp['download'] = '1';
+      results.add(uri.replace(queryParameters: qp));
     }
 
-    return uri;
+    return results;
   }
 
-  static String? _extractDownloadUrlFromHtml(String html) {
-    final patterns = <RegExp>[
-      RegExp(r'"@content\.downloadUrl"\s*:\s*"([^"]+)"'),
-      RegExp(r'"downloadUrl"\s*:\s*"([^"]+)"'),
-      RegExp(r'"FileGetUrl"\s*:\s*"([^"]+)"'),
-      RegExp(r'"download"\s*:\s*"(https:[^"]+)"'),
-    ];
-    for (final pat in patterns) {
-      final m = pat.firstMatch(html);
-      if (m != null && m.group(1) != null) {
-        var u = m.group(1)!;
-        u = u
-            .replaceAll(r'\u0026', '&')
-            .replaceAll(r'\u003d', '=')
-            .replaceAll(r'\u002f', '/')
-            .replaceAll(r'\/', '/')
-            .replaceAll('&amp;', '&');
-        if (u.startsWith('http')) return u;
-      }
-    }
-    return null;
-  }
-
-  static Future<Uint8List> _downloadWithRedirects(
-    HttpClient client,
-    Uri startUri, {
-    Map<String, String>? extraHeaders,
-    bool forceDownloadParam = true,
-  }) async {
-    var currentUri =
-        forceDownloadParam ? _forceDirectDownloadUri(startUri) : startUri;
-    final cookies = <Cookie>[];
-
-    for (int hop = 0; hop < 10; hop++) {
-      final req =
-          await client.getUrl(currentUri).timeout(const Duration(seconds: 20));
-      req.followRedirects = false;
-      if (extraHeaders != null) {
-        extraHeaders.forEach((k, v) => req.headers.set(k, v));
-      }
-      if (cookies.isNotEmpty) {
-        req.cookies.addAll(cookies);
-      }
-
-      final res = await req.close().timeout(const Duration(seconds: 20));
-      if (res.cookies.isNotEmpty) {
-        cookies.addAll(res.cookies);
-      }
-
-      final status = res.statusCode;
-      final loc = res.headers.value(HttpHeaders.locationHeader);
-      if (status >= 300 && status < 400 && loc != null && loc.isNotEmpty) {
-        await res.drain<void>();
-        var nextUri = currentUri.resolve(loc);
-        if (forceDownloadParam) {
-          nextUri = _forceDirectDownloadUri(nextUri);
-        }
-        currentUri = nextUri;
-        continue;
-      }
-
-      final bytes = await _readResponseBytes(res);
-      if (status == 200 && bytes.length > 200 && !_looksLikeHtml(bytes)) {
-        return bytes;
-      }
-
-      // Jika masih berupa halaman HTML, coba ekstrak URL unduhan di dalam HTML
-      if (_looksLikeHtml(bytes)) {
-        final htmlText = utf8.decode(bytes, allowMalformed: true);
-        final embeddedUrl = _extractDownloadUrlFromHtml(htmlText);
-        if (embeddedUrl != null) {
-          final directUri = Uri.parse(embeddedUrl);
-          if (directUri.toString() != currentUri.toString()) {
-            currentUri = directUri;
-            forceDownloadParam = false;
-            continue;
-          }
-        }
-      }
-
-      throw Exception(
-        'HTTP $status dari ${currentUri.host}${currentUri.path}',
-      );
-    }
-
-    throw Exception('Terlalu banyak pengalihan (redirect) dari OneDrive.');
-  }
-
-  static Future<Uint8List> downloadExcelFromOneDrive(String url) async {
-    final cleanUrl = url.trim();
-    if (cleanUrl.isEmpty) {
-      throw Exception(
-          'Link OneDrive masih kosong. Ketuk tombol "OneDrive" untuk mengisi link.');
-    }
-
-    final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 20);
-    client.userAgent =
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-
-    String lastErr = '';
+  static Future<Uri?> _resolveRedirectUri(Uri startUri) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
     try {
-      // 1. Jalur Microsoft Shares API + Badger Anonymous Token (mendukung 1drv.ms/x/c/...)
-      final apiUri = Uri.parse(_toOneDriveShareApiUrl(cleanUrl));
-      final badgerToken = await _fetchBadgerToken(client);
-      if (badgerToken != null && badgerToken.isNotEmpty) {
-        try {
-          return await _downloadWithRedirects(
-            client,
-            apiUri,
-            extraHeaders: <String, String>{
-              'Authorization': 'Badger $badgerToken',
-              'Prefer': 'autoredeem',
-            },
-            forceDownloadParam: false,
-          );
-        } catch (e) {
-          lastErr = e.toString();
+      var current = startUri;
+      for (int hop = 0; hop < 6; hop++) {
+        final req = await client
+            .getUrl(current)
+            .timeout(const Duration(seconds: 8));
+        req.followRedirects = false;
+        req.headers.set(
+          HttpHeaders.userAgentHeader,
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
+        );
+        final res = await req.close().timeout(const Duration(seconds: 8));
+        await res.drain<void>().timeout(const Duration(seconds: 4));
+
+        if (res.isRedirect ||
+            res.statusCode == 301 ||
+            res.statusCode == 302 ||
+            res.statusCode == 303 ||
+            res.statusCode == 307 ||
+            res.statusCode == 308) {
+          final loc = res.headers.value(HttpHeaders.locationHeader);
+          if (loc == null || loc.isEmpty) break;
+          current = current.resolve(loc);
+        } else {
+          break;
         }
       }
-
-      // 2. Jalur Microsoft Shares API tanpa token
-      try {
-        return await _downloadWithRedirects(
-          client,
-          apiUri,
-          extraHeaders: const <String, String>{'Prefer': 'autoredeem'},
-          forceDownloadParam: false,
-        );
-      } catch (e) {
-        lastErr = e.toString();
-      }
-
-      // 3. Jalur redirect langsung dengan transformasi download=1 / download.aspx
-      try {
-        return await _downloadWithRedirects(
-          client,
-          Uri.parse(cleanUrl),
-          forceDownloadParam: true,
-        );
-      } catch (e) {
-        lastErr = e.toString();
-      }
-
-      throw Exception(
-        'Gagal mengunduh file Excel dari OneDrive ($lastErr). '
-        'Coba salin ulang link dari tombol "Share -> Copy link" di OneDrive lalu simpan di menu OneDrive.',
-      );
+      return current;
+    } catch (_) {
+      return null;
     } finally {
       client.close(force: true);
     }
   }
 
-  static bool _looksLikeHtml(Uint8List bytes) {
-    if (bytes.length < 20) return false;
-    if (bytes[0] == 0x50 && bytes[1] == 0x4B) return false;
-    final sample = bytes.sublist(0, bytes.length > 400 ? 400 : bytes.length);
-    final head =
-        utf8.decode(sample, allowMalformed: true).trimLeft().toLowerCase();
-    final lt = String.fromCharCode(60);
-    return head.startsWith('$lt!doctype') ||
-        head.startsWith('${lt}html') ||
-        head.contains('${lt}head') ||
-        head.contains('${lt}script');
-  }
+  static Future<Uint8List> _fetchBytesWithTimeout(Uri startUri) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      var current = startUri;
+      final cookies = <Cookie>[];
 
-  // ==========================================================================
-  // BACA FILE .XLSX / .CSV
-  // ==========================================================================
-  static dynamic parseSpreadsheetBytes(
-    Uint8List bytes, [
-    String fileName = 'data.xlsx',
-  ]) {
-    if (bytes.isEmpty) {
-      throw Exception('File kosong (0 byte).');
+      for (int hop = 0; hop < 7; hop++) {
+        final req = await client
+            .getUrl(current)
+            .timeout(const Duration(seconds: 12));
+        req.followRedirects = false;
+        req.headers.set(
+          HttpHeaders.userAgentHeader,
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
+        );
+        req.headers.set(HttpHeaders.acceptHeader, '*/*');
+        if (cookies.isNotEmpty) {
+          req.cookies.addAll(cookies);
+        }
+
+        final res = await req.close().timeout(const Duration(seconds: 12));
+        cookies.addAll(res.cookies);
+
+        if (res.isRedirect ||
+            res.statusCode == 301 ||
+            res.statusCode == 302 ||
+            res.statusCode == 303 ||
+            res.statusCode == 307 ||
+            res.statusCode == 308) {
+          await res.drain<void>().timeout(const Duration(seconds: 4));
+          final loc = res.headers.value(HttpHeaders.locationHeader);
+          if (loc == null || loc.isEmpty) {
+            throw Exception('Redirect OneDrive kosong.');
+          }
+          current = current.resolve(loc);
+          continue;
+        }
+
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          await res.drain<void>().timeout(const Duration(seconds: 4));
+          throw Exception('HTTP ${res.statusCode} dari server OneDrive.');
+        }
+
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk
+            in res.timeout(const Duration(seconds: 12))) {
+          builder.add(chunk);
+          if (builder.length > 35 * 1024 * 1024) {
+            throw Exception('Ukuran file terlalu besar (lebih dari 35 MB).');
+          }
+        }
+        return builder.takeBytes();
+      }
+      throw Exception('Terlalu banyak pengalihan (redirect) pada link OneDrive.');
+    } finally {
+      client.close(force: true);
     }
-    return _decodeBytesSync(bytes, fileName);
   }
 
-  static dynamic _decodeBytesSync(
+  static bool _isZipXlsxBytes(Uint8List bytes) {
+    return bytes.length >= 4 &&
+        bytes[0] == 0x50 &&
+        bytes[1] == 0x4B &&
+        (bytes[2] == 0x03 || bytes[2] == 0x05 || bytes[2] == 0x07);
+  }
+
+  // ==========================================================================
+  // PARSER SPREADSHEET (.XLSX ZIP/XML & .CSV)
+  // ==========================================================================
+  static Map<String, List<List<String>>> parseSpreadsheetBytes(
     Uint8List bytes,
     String fileName,
   ) {
-    if (bytes.length >= 4 &&
-        bytes[0] == 0x50 &&
-        bytes[1] == 0x4B &&
-        bytes[2] == 0x03 &&
-        bytes[3] == 0x04) {
-      return _decodeXlsxZip(bytes);
+    if (_isZipXlsxBytes(bytes)) {
+      return _parseXlsxArchive(bytes);
     }
-
-    final text = utf8.decode(bytes, allowMalformed: true);
-    final lines = const LineSplitter().convert(text);
-    final List<dynamic> rows = [];
-    final sep = text.contains('\t')
-        ? '\t'
-        : (text.contains(';') ? ';' : ',');
-    for (final line in lines) {
-      if (line.trim().isEmpty) continue;
-      rows.add(line.split(sep).map((c) => c.trim()).toList());
+    if (fileName.toLowerCase().endsWith('.xls')) {
+      throw Exception(
+        'Format .xls lama (97-2003) tidak didukung langsung. Simpan ulang file sebagai .xlsx atau .csv.',
+      );
     }
-    final cleanName = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
-    final Map<String, dynamic> csvResult = {
-      cleanName.isEmpty ? 'Sheet1' : cleanName: rows.cast<List<String>>(),
-    };
-    return csvResult.cast<String, List<List<String>>>();
+    return _parseCsvBytes(bytes, fileName);
   }
 
-  static dynamic _decodeXlsxZip(Uint8List bytes) {
-    final lt = String.fromCharCode(60);
-    final gt = String.fromCharCode(62);
+  static Map<String, List<List<String>>> _parseCsvBytes(
+    Uint8List bytes,
+    String fileName,
+  ) {
+    final text = utf8.decode(bytes, allowMalformed: true);
+    final lines = const LineSplitter().convert(text);
+    if (lines.isEmpty) return {};
 
+    final firstLine = lines.first;
+    final delimiter = ';'.allMatches(firstLine).length >
+            ','.allMatches(firstLine).length
+        ? ';'
+        : ',';
+
+    final rows = <List<String>>[];
+    for (final line in lines) {
+      if (line.trim().isEmpty) continue;
+      rows.add(_splitCsvLine(line, delimiter));
+    }
+    final sheetName = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
+    return {sheetName.isEmpty ? 'Sheet1' : sheetName: rows};
+  }
+
+  static List<String> _splitCsvLine(String line, String delimiter) {
+    final result = <String>[];
+    final buf = StringBuffer();
+    bool inQuotes = false;
+    for (int i = 0; i < line.length; i++) {
+      final ch = line[i];
+      if (ch == '"') {
+        if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
+          buf.write('"');
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch == delimiter && !inQuotes) {
+        result.add(buf.toString().trim());
+        buf.clear();
+      } else {
+        buf.write(ch);
+      }
+    }
+    result.add(buf.toString().trim());
+    return result;
+  }
+
+  static Map<String, List<List<String>>> _parseXlsxArchive(Uint8List bytes) {
     final archive = ZipDecoder().decodeBytes(bytes);
     final fileMap = <String, ArchiveFile>{};
-    for (final f in archive.files) {
+    for (final f in archive) {
       if (f.isFile) {
-        fileMap[f.name.replaceAll('\\', '/')] = f;
+        fileMap[f.name] = f;
       }
     }
 
-    // 1. sharedStrings.xml
+    // 1. Baca sharedStrings.xml jika ada
     final sharedStrings = <String>[];
     final ssFile = fileMap['xl/sharedStrings.xml'];
     if (ssFile != null) {
       final ssXml =
           utf8.decode(ssFile.content as List<int>, allowMalformed: true);
-      final siOpen = '${lt}si';
-      final siClose = '$lt/si$gt';
-      int pos = 0;
-      int guard = 0;
-      while (guard++ < 500000) {
-        final s = ssXml.indexOf(siOpen, pos);
-        if (s == -1) break;
-        final e = ssXml.indexOf(siClose, s);
-        if (e == -1) break;
-        final block = ssXml.substring(s, e + siClose.length);
-        sharedStrings.add(_extractTextNodes(block, lt, gt));
-        pos = e + siClose.length;
+      final siRegex = RegExp(r'<si\b[^>]*>(.*?)</si>', dotAll: true);
+      final tRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
+      for (final siMatch in siRegex.allMatches(ssXml)) {
+        final siBody = siMatch.group(1) ?? '';
+        final sb = StringBuffer();
+        for (final tMatch in tRegex.allMatches(siBody)) {
+          sb.write(_decodeXmlEntities(tMatch.group(1) ?? ''));
+        }
+        sharedStrings.add(sb.toString());
       }
     }
 
-    // 2. workbook.xml & rels
+    // 2. Petakan nama sheet dari workbook.xml & workbook.xml.rels
     final relTargets = <String, String>{};
     final relsFile = fileMap['xl/_rels/workbook.xml.rels'];
     if (relsFile != null) {
       final relsXml =
           utf8.decode(relsFile.content as List<int>, allowMalformed: true);
-      final relOpen = '${lt}Relationship';
-      int pos = 0;
-      int guard = 0;
-      while (guard++ < 500) {
-        final s = relsXml.indexOf(relOpen, pos);
-        if (s == -1) break;
-        final e = relsXml.indexOf(gt, s);
-        if (e == -1) break;
-        final tag = relsXml.substring(s, e + 1);
-        final id = _attr(tag, 'Id');
-        var target = _attr(tag, 'Target');
-        if (id.isNotEmpty && target.isNotEmpty) {
-          if (target.startsWith('/')) target = target.substring(1);
-          if (!target.startsWith('xl/')) target = 'xl/$target';
+      final relRegex = RegExp(r'<Relationship\b([^>]+)/?>');
+      for (final m in relRegex.allMatches(relsXml)) {
+        final attrs = m.group(1) ?? '';
+        final id = _extractAttr(attrs, 'Id');
+        var target = _extractAttr(attrs, 'Target');
+        if (id != null && target != null) {
+          if (target.startsWith('/')) {
+            target = target.substring(1);
+          } else if (!target.startsWith('xl/')) {
+            target = 'xl/$target';
+          }
           relTargets[id] = target;
         }
-        pos = e + 1;
       }
     }
 
-    final sheetNames = <String>[];
-    final sheetPaths = <String>[];
+    final sheetEntries = <MapEntry<String, String>>[];
     final wbFile = fileMap['xl/workbook.xml'];
     if (wbFile != null) {
       final wbXml =
           utf8.decode(wbFile.content as List<int>, allowMalformed: true);
-      final shOpen = '${lt}sheet ';
-      int pos = 0;
-      int guard = 0;
-      while (guard++ < 200) {
-        final s = wbXml.indexOf(shOpen, pos);
-        if (s == -1) break;
-        final e = wbXml.indexOf(gt, s);
-        if (e == -1) break;
-        final tag = wbXml.substring(s, e + 1);
-        final name = _unescapeXml(_attr(tag, 'name'));
-        final rId = _attr(tag, 'r:id');
-        final path = relTargets[rId] ?? '';
-        if (name.isNotEmpty && path.isNotEmpty && fileMap.containsKey(path)) {
-          sheetNames.add(name);
-          sheetPaths.add(path);
+      final sheetRegex = RegExp(r'<sheet\b([^>]+)/?>');
+      for (final m in sheetRegex.allMatches(wbXml)) {
+        final attrs = m.group(1) ?? '';
+        final rawName = _extractAttr(attrs, 'name') ?? 'Sheet';
+        final name = _decodeXmlEntities(rawName);
+        final rId = _extractAttr(attrs, 'r:id') ?? _extractAttr(attrs, 'id');
+        if (rId != null && relTargets.containsKey(rId)) {
+          sheetEntries.add(MapEntry(name, relTargets[rId]!));
         }
-        pos = e + 1;
       }
     }
 
-    if (sheetNames.isEmpty) {
-      final wsPaths = fileMap.keys
-          .where((k) => k.startsWith('xl/worksheets/sheet') && k.endsWith('.xml'))
+    if (sheetEntries.isEmpty) {
+      final wsKeys = fileMap.keys
+          .where((k) =>
+              k.startsWith('xl/worksheets/sheet') && k.endsWith('.xml'))
           .toList()
         ..sort();
-      for (int i = 0; i < wsPaths.length; i++) {
-        sheetNames.add('Sheet${i + 1}');
-        sheetPaths.add(wsPaths[i]);
+      for (int i = 0; i < wsKeys.length; i++) {
+        sheetEntries.add(MapEntry('Sheet${i + 1}', wsKeys[i]));
       }
     }
 
-    // 3. Parse setiap worksheet (batas 150.000 baris agar sheet Pengirim besar terbaca penuh)
-    final Map<String, dynamic> result = {};
-    for (int i = 0; i < sheetNames.length; i++) {
-      final wsFile = fileMap[sheetPaths[i]];
+    // 3. Parse tiap worksheet XML
+    final result = <String, List<List<String>>>{};
+    for (final entry in sheetEntries) {
+      final wsFile = fileMap[entry.value];
       if (wsFile == null) continue;
       final wsXml =
           utf8.decode(wsFile.content as List<int>, allowMalformed: true);
-      result[sheetNames[i]] = _parseWorksheetXml(wsXml, sharedStrings, lt, gt);
+      result[entry.key] = _parseWorksheetXml(wsXml, sharedStrings);
     }
 
-    if (result.isEmpty) {
-      throw Exception('Tidak ada sheet yang terbaca di dalam file .xlsx.');
-    }
-    return result.cast<String, List<List<String>>>();
+    return result;
   }
 
-  static dynamic _parseWorksheetXml(
+  static List<List<String>> _parseWorksheetXml(
     String xml,
     List<String> sharedStrings,
-    String lt,
-    String gt,
   ) {
-    final List<dynamic> rows = [];
-    final rowOpen = '${lt}row';
-    final rowClose = '$lt/row$gt';
-    final cellOpen = '${lt}c';
-    final cellClose = '$lt/c$gt';
-    final vOpen = '$lt' 'v$gt';
-    final vClose = '$lt/v$gt';
+    final rows = <List<String>>[];
+    final rowRegex = RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true);
+    final cellRegex = RegExp(
+      r'<c\b([^/>]*)(?:>(.*?)</c>|/>)',
+      dotAll: true,
+    );
+    final vRegex = RegExp(r'<v\b[^>]*>(.*?)</v>', dotAll: true);
+    final tRegex = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
 
-    int pos = 0;
-    int rowGuard = 0;
-    int emptyStreak = 0;
+    for (final rowMatch in rowRegex.allMatches(xml)) {
+      final rowBody = rowMatch.group(1) ?? '';
+      final rowCells = <String>[];
+      int fallbackCol = 0;
 
-    while (rowGuard++ < 150000) {
-      final rStart = xml.indexOf(rowOpen, pos);
-      if (rStart == -1) break;
-      final rTagEnd = xml.indexOf(gt, rStart);
-      if (rTagEnd == -1) break;
+      for (final cellMatch in cellRegex.allMatches(rowBody)) {
+        final attrs = cellMatch.group(1) ?? '';
+        final cellBody = cellMatch.group(2) ?? '';
+        final ref = _extractAttr(attrs, 'r');
+        final colIdx = ref != null ? _colRefToIndex(ref) : fallbackCol;
+        fallbackCol = colIdx + 1;
 
-      if (xml[rTagEnd - 1] == '/') {
-        pos = rTagEnd + 1;
-        continue;
-      }
-
-      final rEnd = xml.indexOf(rowClose, rTagEnd);
-      if (rEnd == -1) break;
-
-      final rowContent = xml.substring(rTagEnd + 1, rEnd);
-      pos = rEnd + rowClose.length;
-
-      final rowCells = <int, String>{};
-      int maxCol = -1;
-      int cPos = 0;
-      int cellGuard = 0;
-
-      while (cellGuard++ < 250) {
-        final cStart = rowContent.indexOf(cellOpen, cPos);
-        if (cStart == -1) break;
-        final nextChar = cStart + cellOpen.length < rowContent.length
-            ? rowContent[cStart + cellOpen.length]
-            : '';
-        if (nextChar != ' ' && nextChar != gt && nextChar != '/') {
-          cPos = cStart + cellOpen.length;
-          continue;
+        while (rowCells.length <= colIdx) {
+          rowCells.add('');
         }
 
-        final cTagEnd = rowContent.indexOf(gt, cStart);
-        if (cTagEnd == -1) break;
-        final cTag = rowContent.substring(cStart, cTagEnd + 1);
-        final ref = _attr(cTag, 'r');
-        final type = _attr(cTag, 't');
-        final colIdx = ref.isNotEmpty ? _colLettersToIndex(ref) : (maxCol + 1);
-
-        if (rowContent[cTagEnd - 1] == '/') {
-          cPos = cTagEnd + 1;
-          continue;
-        }
-
-        final cEnd = rowContent.indexOf(cellClose, cTagEnd);
-        if (cEnd == -1) break;
-        final cellBody = rowContent.substring(cTagEnd + 1, cEnd);
-        cPos = cEnd + cellClose.length;
-
-        if (colIdx < 0 || colIdx > 80) continue;
-
+        final cellType = _extractAttr(attrs, 't') ?? '';
         String val = '';
-        if (type == 'inlineStr') {
-          val = _extractTextNodes(cellBody, lt, gt);
+
+        if (cellType == 'inlineStr') {
+          final sb = StringBuffer();
+          for (final tm in tRegex.allMatches(cellBody)) {
+            sb.write(_decodeXmlEntities(tm.group(1) ?? ''));
+          }
+          val = sb.toString();
         } else {
-          final vs = cellBody.indexOf(vOpen);
-          if (vs != -1) {
-            final ve = cellBody.indexOf(vClose, vs + vOpen.length);
-            if (ve != -1) {
-              val = cellBody.substring(vs + vOpen.length, ve).trim();
+          final vm = vRegex.firstMatch(cellBody);
+          final rawV = vm != null ? (vm.group(1) ?? '').trim() : '';
+          if (cellType == 's') {
+            final idx = int.tryParse(rawV);
+            if (idx != null && idx >= 0 && idx < sharedStrings.length) {
+              val = sharedStrings[idx];
             }
-          }
-          if (type == 's') {
-            final idx = int.tryParse(val) ?? -1;
-            val = (idx >= 0 && idx < sharedStrings.length)
-                ? sharedStrings[idx]
-                : '';
-          } else if (type == 'str') {
-            val = _unescapeXml(val);
-          } else if (type == 'b') {
-            val = val == '1' ? 'TRUE' : 'FALSE';
+          } else if (cellType == 'str' || cellType == 'e') {
+            val = _decodeXmlEntities(rawV);
+          } else if (cellType == 'b') {
+            val = rawV == '1' ? 'TRUE' : 'FALSE';
+          } else {
+            val = _decodeXmlEntities(rawV);
           }
         }
 
-        if (val.isNotEmpty) {
-          rowCells[colIdx] = val;
-          if (colIdx > maxCol) maxCol = colIdx;
-        }
+        rowCells[colIdx] = val.trim();
       }
 
-      if (maxCol == -1) {
-        emptyStreak++;
-        if (emptyStreak > 100) break;
-        continue;
+      if (rowCells.any((c) => c.isNotEmpty)) {
+        rows.add(rowCells);
       }
-
-      emptyStreak = 0;
-      final rowList = List<String>.filled(maxCol + 1, '');
-      rowCells.forEach((k, v) => rowList[k] = v);
-      rows.add(rowList);
     }
 
-    return rows.cast<List<String>>();
+    return rows;
   }
 
-  static String _extractTextNodes(String xml, String lt, String gt) {
-    final tOpen = '${lt}t';
-    final tClose = '$lt/t$gt';
-    final buf = StringBuffer();
-    int pos = 0;
-    int guard = 0;
-    while (guard++ < 500) {
-      final s = xml.indexOf(tOpen, pos);
-      if (s == -1) break;
-      final after = s + tOpen.length < xml.length ? xml[s + tOpen.length] : '';
-      if (after != gt && after != ' ' && after != '/') {
-        pos = s + tOpen.length;
-        continue;
-      }
-      final tagEnd = xml.indexOf(gt, s);
-      if (tagEnd == -1) break;
-      if (xml[tagEnd - 1] == '/') {
-        pos = tagEnd + 1;
-        continue;
-      }
-      final e = xml.indexOf(tClose, tagEnd);
-      if (e == -1) break;
-      buf.write(xml.substring(tagEnd + 1, e));
-      pos = e + tClose.length;
-    }
-    return _unescapeXml(buf.toString());
+  static String? _extractAttr(String attrs, String name) {
+    final m = RegExp('\\b$name="([^"]*)"').firstMatch(attrs);
+    return m?.group(1);
   }
 
-  static String _attr(String tag, String name) {
-    final pat = RegExp('$name\\s*=\\s*["\']([^"\']*)["\']');
-    final m = pat.firstMatch(tag);
-    return m != null ? m.group(1)! : '';
-  }
-
-  static int _colLettersToIndex(String cellRef) {
+  static int _colRefToIndex(String cellRef) {
     int col = 0;
     for (int i = 0; i < cellRef.length; i++) {
       final code = cellRef.codeUnitAt(i);
@@ -646,168 +484,296 @@ class SpreadsheetParser {
         break;
       }
     }
-    return col - 1;
+    return col > 0 ? col - 1 : 0;
   }
 
-  static String _unescapeXml(String s) {
-    if (!s.contains('&')) return s;
-    return s
+  static String _decodeXmlEntities(String input) {
+    if (!input.contains('&')) return input;
+    return input
         .replaceAll('&amp;', '&')
-        .replaceAll('&lt;', String.fromCharCode(60))
-        .replaceAll('&gt;', String.fromCharCode(62))
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
         .replaceAll('&quot;', '"')
         .replaceAll('&apos;', "'")
-        .replaceAll('&#10;', '\n')
-        .replaceAll('&#13;', '');
+        .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+          final code = int.tryParse(m.group(1)!, radix: 16);
+          return code != null ? String.fromCharCode(code) : m.group(0)!;
+        })
+        .replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+          final code = int.tryParse(m.group(1)!);
+          return code != null ? String.fromCharCode(code) : m.group(0)!;
+        });
   }
 
   // ==========================================================================
-  // EKSTRAK TABEL KHUSUS "BELUM TUNTAS"
+  // EKSTRAK TABEL "BELUM TUNTAS" DARI WORKBOOK
   // ==========================================================================
-  static ParsedBelumTuntasTable? tryExtractBelumTuntasTable(dynamic sheetsMap) {
-    try {
-      return extractBelumTuntasTable(sheetsMap);
-    } catch (_) {
-      return null;
-    }
-  }
-
   static ParsedBelumTuntasTable extractBelumTuntasTable(dynamic sheetsMap) {
-    final map = sheetsMap as Map<String, dynamic>;
-    final extraPhones = <String, List<String>>{};
+    final parsed = tryExtractBelumTuntasTable(sheetsMap);
+    if (parsed == null) {
+      final map = sheetsMap as Map<String, dynamic>;
+      throw Exception(
+        'Tabel dengan judul/sheet "BELUM TUNTAS" tidak ditemukan.\n'
+        'Sheet tersedia: ${map.keys.join(", ")}',
+      );
+    }
+    return parsed;
+  }
 
+  static ParsedBelumTuntasTable? tryExtractBelumTuntasTable(dynamic sheetsMap) {
+    final map = sheetsMap as Map<String, dynamic>;
+    if (map.isEmpty) return null;
+
+    // Kumpulkan nomor HP dari sheet Pengirim jika ikut ada di workbook yang sama
+    final extraPhones = <String, List<String>>{};
     for (final entry in map.entries) {
-      final rows = entry.value as List<List<String>>;
-      if (rows.length < 2) continue;
-      final headLower = rows.first.map((e) => e.toLowerCase().trim()).toList();
-      final idxNo = headLower.indexWhere((h) =>
-          h != 'tipe pengirim' &&
-          (h.contains('pengirim') ||
-              h.contains('nomor') ||
-              h == 'hp' ||
-              h == 'no hp'));
-      final idxKd = headLower.indexWhere(
-          (h) => h.contains('kode') || h == 'id' || h.contains('id rs'));
-      if (idxNo >= 0 && idxKd >= 0) {
-        for (final r in rows.skip(1)) {
-          if (idxKd >= r.length || idxNo >= r.length) continue;
-          final k = r[idxKd].trim().toUpperCase();
-          final p = normalizePhone(r[idxNo]);
-          if (k.isNotEmpty && p.startsWith('0') && p.length >= 8) {
-            extraPhones.putIfAbsent(k, () => []);
-            if (!extraPhones[k]!.contains(p)) extraPhones[k]!.add(p);
+      if (entry.key.toUpperCase().contains('PENGIRIM')) {
+        final rows = entry.value as List<List<String>>;
+        for (final row in rows.skip(1)) {
+          String? kode;
+          String? phone;
+          for (final cell in row) {
+            final up = cell.trim().toUpperCase();
+            if (kode == null && RegExp(r'^[A-Z]{2,6}\d{2,8}$').hasMatch(up)) {
+              kode = up;
+            }
+            final norm = normalizePhone(cell);
+            if (phone == null && norm.startsWith('0') && norm.length >= 8) {
+              phone = norm;
+            }
+          }
+          if (kode != null && phone != null) {
+            extraPhones.putIfAbsent(kode, () => []);
+            if (!extraPhones[kode]!.contains(phone)) {
+              extraPhones[kode]!.add(phone);
+            }
           }
         }
       }
     }
 
+    // Cari marker "BELUM TUNTAS" di dalam sheet
     for (final entry in map.entries) {
       final sheetName = entry.key;
       final rows = entry.value as List<List<String>>;
       if (rows.isEmpty) continue;
 
       int markerRow = -1;
+      int startCol = 0;
+
       for (int r = 0; r < rows.length; r++) {
-        final joined = rows[r].join(' ').toUpperCase();
-        if (joined.contains('BELUM TUNTAS')) {
-          markerRow = r;
-          break;
+        for (int c = 0; c < rows[r].length; c++) {
+          final cellUp = rows[r][c].toUpperCase().trim();
+          if (cellUp.contains('BELUM TUNTAS')) {
+            markerRow = r;
+            startCol = c;
+            break;
+          }
         }
+        if (markerRow >= 0) break;
       }
 
-      if (markerRow == -1 &&
-          !sheetName.toUpperCase().contains('BELUM TUNTAS') &&
-          !sheetName.toUpperCase().contains('TAGIHAN')) {
+      if (markerRow == -1 && sheetName.toUpperCase().contains('BELUM TUNTAS')) {
+        markerRow = -1;
+        startCol = 0;
+      } else if (markerRow == -1) {
         continue;
       }
 
-      int headerRow = markerRow >= 0 ? markerRow + 1 : 0;
-      for (int r = headerRow; r < rows.length && r <= headerRow + 4; r++) {
-        final joined = rows[r].join(' ').toLowerCase();
-        if (joined.contains('id') ||
-            joined.contains('kode') ||
+      // Cari baris header setelah markerRow
+      int headerRowIdx = -1;
+      for (int r = markerRow + 1; r < rows.length && r <= markerRow + 8; r++) {
+        final slice = rows[r].skip(startCol).toList();
+        final joined = slice.join(' ').toLowerCase();
+        if (joined.contains('kode') ||
+            joined.contains('id') ||
             joined.contains('nama') ||
             joined.contains('saldo') ||
             joined.contains('tagihan')) {
-          headerRow = r;
+          headerRowIdx = r;
           break;
         }
       }
 
-      if (headerRow >= rows.length) continue;
-      final headers = rows[headerRow].map((h) => h.trim()).toList();
-      final List<dynamic> dataRows = [];
+      if (headerRowIdx == -1) continue;
 
-      for (int r = headerRow + 1; r < rows.length; r++) {
-        final row = rows[r];
-        final nonEmpty = row.where((c) => c.trim().isNotEmpty).toList();
-        if (nonEmpty.isEmpty) {
-          if (dataRows.isNotEmpty) break;
+      final rawHeaders = rows[headerRowIdx].skip(startCol).toList();
+      while (rawHeaders.isNotEmpty && rawHeaders.last.trim().isEmpty) {
+        rawHeaders.removeLast();
+      }
+      if (rawHeaders.isEmpty) continue;
+
+      final dataRows = <List<String>>[];
+      int emptyStreak = 0;
+
+      for (int r = headerRowIdx + 1; r < rows.length; r++) {
+        final slice = rows[r]
+            .skip(startCol)
+            .take(rawHeaders.length)
+            .map((e) => e.trim())
+            .toList();
+        while (slice.length < rawHeaders.length) {
+          slice.add('');
+        }
+
+        final nonEmpty = slice.where((c) => c.isNotEmpty).length;
+        if (nonEmpty == 0) {
+          emptyStreak++;
+          if (emptyStreak >= 2 && dataRows.isNotEmpty) break;
           continue;
         }
-        final upperFirst = nonEmpty.first.trim().toUpperCase();
-        if (upperFirst == 'TOTAL' ||
-            upperFirst.startsWith('TOTAL ') ||
-            upperFirst.startsWith('JUMLAH')) {
+        emptyStreak = 0;
+
+        final joinedUpper = slice.join(' ').toUpperCase();
+        if (joinedUpper.startsWith('TOTAL') ||
+            joinedUpper.contains('SUDAH LUNAS') ||
+            joinedUpper.contains('SELESAI')) {
           break;
         }
-        dataRows.add(row);
+
+        dataRows.add(slice);
       }
 
-      if (dataRows.isNotEmpty) {
-        return ParsedBelumTuntasTable(
-          sourceSheet: sheetName,
-          headers: headers,
-          rows: dataRows.cast<List<String>>(),
-          extraPhoneMap: extraPhones,
-        );
+      return ParsedBelumTuntasTable(
+        headers: rawHeaders,
+        rows: dataRows,
+        sourceSheet: sheetName,
+        extraPhoneMap: extraPhones,
+      );
+    }
+
+    return null;
+  }
+
+  // ==========================================================================
+  // HELPER KONVERSI ANGKA, TANGGAL, TELEPON, BOOLEAN
+  // ==========================================================================
+  static bool isTruthy(String val) {
+    final v = val.trim().toUpperCase();
+    return v == '1' ||
+        v == 'TRUE' ||
+        v == 'YA' ||
+        v == 'YES' ||
+        v == 'Y' ||
+        v == 'AKTIF' ||
+        v == 'SUSPEND';
+  }
+
+  static int parseOtomaxNumber(String raw) {
+    var s = raw.trim();
+    if (s.isEmpty) return 0;
+    bool isNeg = false;
+    if (s.startsWith('(') && s.endsWith(')')) {
+      isNeg = true;
+      s = s.substring(1, s.length - 1);
+    }
+    if (s.contains('-')) {
+      isNeg = true;
+    }
+    s = s.replaceAll(RegExp(r'rp', caseSensitive: false), '').trim();
+
+    // Tangani format desimal titik/koma
+    if (RegExp(r'^-?\d+\.\d{1,2}$').hasMatch(s)) {
+      final d = double.tryParse(s);
+      if (d != null) return d.round();
+    }
+
+    final digitsOnly = s.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digitsOnly.isEmpty) return 0;
+    final val = int.tryParse(digitsOnly) ?? 0;
+    return isNeg ? -val : val;
+  }
+
+  static DateTime? parseOtomaxDate(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return null;
+
+    // Excel serial date (contoh: 46353.5412)
+    final serial = double.tryParse(s);
+    if (serial != null && serial > 30000 && serial < 70000) {
+      final days = serial.floor();
+      final fraction = serial - days;
+      final base = DateTime(1899, 12, 30).add(Duration(days: days));
+      final seconds = (fraction * 86400).round();
+      return base.add(Duration(seconds: seconds));
+    }
+
+    // Format dd/MM/yyyy atau dd-MM-yyyy
+    final m = RegExp(
+      r'(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})(?:\s+(\d{1,2})[:.](\d{1,2}))?',
+    ).firstMatch(s);
+    if (m != null) {
+      final d = int.parse(m.group(1)!);
+      final mo = int.parse(m.group(2)!);
+      var y = int.parse(m.group(3)!);
+      if (y < 100) y += 2000;
+      final h = m.group(4) != null ? int.parse(m.group(4)!) : 0;
+      final min = m.group(5) != null ? int.parse(m.group(5)!) : 0;
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return DateTime(y, mo, d, h, min);
       }
     }
 
-    throw Exception(
-      'Tabel "BELUM TUNTAS" tidak ditemukan di sheet mana pun (${map.keys.join(", ")}).',
-    );
+    return DateTime.tryParse(s);
+  }
+
+  static String formatDisplayDate(String raw, DateTime? dt) {
+    if (dt == null) return raw.trim();
+    final d = dt.day.toString().padLeft(2, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    if (dt.hour == 0 && dt.minute == 0) {
+      return '$d/$m/${dt.year}';
+    }
+    final h = dt.hour.toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    return '$d/$m/${dt.year} $h.$min';
+  }
+
+  static String normalizePhone(String raw) {
+    var digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.isEmpty) return '';
+    if (digits.startsWith('62')) {
+      digits = '0${digits.substring(2)}';
+    } else if (digits.startsWith('8')) {
+      digits = '0$digits';
+    }
+    return digits;
   }
 }
 
 // ============================================================================
-// EXPORTER BACKUP .XLSX UNTUK TABEL BELUM TUNTAS
+// EKSPOR BACKUP TABEL BELUM TUNTAS KE FILE .XLSX VALID
 // ============================================================================
 class BelumTuntasExcelExporter {
   static Uint8List buildBackupXlsx({
+    required List<String> headers,
     required List<BelumTuntasItem> items,
-    List<String>? headers,
   }) {
-    final lt = String.fromCharCode(60);
-    final gt = String.fromCharCode(62);
-
-    final cols = (headers != null && headers.isNotEmpty)
+    final effectiveHeaders = headers.isNotEmpty
         ? headers
-        : (items.isNotEmpty && items.first.rawHeaders.isNotEmpty)
-            ? items.first.rawHeaders
-            : <String>[
-                'ID',
-                'Nama Toko',
-                'Upline',
-                'Penjab',
-                'Jadwal',
-                'Keterangan',
-                'Aktivitas',
-                'Saldo',
-                'Tagihan',
-                'No HP',
-              ];
+        : <String>[
+            'Kode',
+            'Nama',
+            'Upline',
+            'Penjab',
+            'Jadwal',
+            'Keterangan',
+            'Aktivitas',
+            'Saldo',
+            'Tagihan',
+            'No HP',
+          ];
 
-    final List<dynamic> allRows = [
-      <String>['BELUM TUNTAS'],
-      cols,
+    final allRows = <List<String>>[
+      ['TABEL BELUM TUNTAS'],
+      effectiveHeaders,
     ];
 
     for (final item in items) {
-      if (item.rawValues.isNotEmpty && item.rawValues.length >= cols.length) {
+      if (item.rawValues.isNotEmpty) {
         allRows.add(item.rawValues);
       } else {
-        allRows.add(<String>[
+        allRows.add([
           item.kode,
           item.nama,
           item.kodeUpline,
@@ -822,95 +788,85 @@ class BelumTuntasExcelExporter {
       }
     }
 
-    final sheetBuf = StringBuffer();
-    sheetBuf
-        .write('$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt');
-    sheetBuf.write(
-        '${lt}worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"$gt');
-    sheetBuf.write('${lt}sheetData$gt');
+    final sheetXml = StringBuffer()
+      ..writeln('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+      ..writeln(
+          '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
+      ..writeln('<sheetData>');
 
     for (int r = 0; r < allRows.length; r++) {
       final rowNum = r + 1;
-      sheetBuf.write('${lt}row r="$rowNum"$gt');
-      final row = allRows[r] as List<String>;
+      sheetXml.writeln('<row r="$rowNum">');
+      final row = allRows[r];
       for (int c = 0; c < row.length; c++) {
-        final colRef = '${_colIndexToLetters(c)}$rowNum';
-        final rawVal = row[c];
-        final asNum = num.tryParse(rawVal);
-        if (asNum != null &&
-            !rawVal.startsWith('0') &&
-            rawVal.trim().isNotEmpty) {
-          sheetBuf
-              .write('${lt}c r="$colRef"$gt${lt}v$gt$rawVal$lt/v$gt$lt/c$gt');
-        } else {
-          final escaped = _escapeXml(rawVal);
-          sheetBuf.write(
-              '${lt}c r="$colRef" t="inlineStr"$gt${lt}is$gt${lt}t$gt$escaped$lt/t$gt$lt/is$gt$lt/c$gt');
-        }
+        final cellRef = '${_indexToColRef(c)}$rowNum';
+        final escaped = _escapeXml(row[c]);
+        sheetXml.writeln(
+          '<c r="$cellRef" t="inlineStr"><is><t>$escaped</t></is></c>',
+        );
       }
-      sheetBuf.write('$lt/row$gt');
+      sheetXml.writeln('</row>');
     }
-    sheetBuf.write('$lt/sheetData$gt$lt/worksheet$gt');
 
-    final contentTypes =
-        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
-        '${lt}Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"$gt'
-        '${lt}Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/$gt'
-        '${lt}Default Extension="xml" ContentType="application/xml"/$gt'
-        '${lt}Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/$gt'
-        '${lt}Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/$gt'
-        '$lt/Types$gt';
+    sheetXml.writeln('</sheetData></worksheet>');
 
-    final rootRels =
-        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
-        '${lt}Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"$gt'
-        '${lt}Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/$gt'
-        '$lt/Relationships$gt';
+    const contentTypes = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>''';
 
-    final workbookXml =
-        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
-        '${lt}workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"$gt'
-        '${lt}sheets$gt${lt}sheet name="BELUM TUNTAS" sheetId="1" r:id="rId1"/$gt$lt/sheets$gt'
-        '$lt/workbook$gt';
+    const rootRels = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>''';
 
-    final wbRels =
-        '$lt?xml version="1.0" encoding="UTF-8" standalone="yes"?$gt'
-        '${lt}Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"$gt'
-        '${lt}Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/$gt'
-        '$lt/Relationships$gt';
+    const workbookXml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Belum Tuntas" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>''';
+
+    const workbookRels = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>''';
 
     final archive = Archive();
-    _addUtf8File(archive, '[Content_Types].xml', contentTypes);
-    _addUtf8File(archive, '_rels/.rels', rootRels);
-    _addUtf8File(archive, 'xl/workbook.xml', workbookXml);
-    _addUtf8File(archive, 'xl/_rels/workbook.xml.rels', wbRels);
-    _addUtf8File(archive, 'xl/worksheets/sheet1.xml', sheetBuf.toString());
+    _addXmlFile(archive, '[Content_Types].xml', contentTypes);
+    _addXmlFile(archive, '_rels/.rels', rootRels);
+    _addXmlFile(archive, 'xl/workbook.xml', workbookXml);
+    _addXmlFile(archive, 'xl/_rels/workbook.xml.rels', workbookRels);
+    _addXmlFile(archive, 'xl/worksheets/sheet1.xml', sheetXml.toString());
 
     final encoded = ZipEncoder().encode(archive);
-    return Uint8List.fromList(encoded ?? <int>[]);
+    return Uint8List.fromList(encoded ?? const []);
   }
 
-  static void _addUtf8File(Archive archive, String path, String content) {
-    final bytes = utf8.encode(content);
-    archive.addFile(ArchiveFile(path, bytes.length, bytes));
+  static void _addXmlFile(Archive archive, String path, String content) {
+    final data = utf8.encode(content);
+    archive.addFile(ArchiveFile(path, data.length, data));
   }
 
-  static String _colIndexToLetters(int index) {
-    var n = index + 1;
-    var s = '';
+  static String _indexToColRef(int index) {
+    int n = index + 1;
+    final sb = StringBuffer();
     while (n > 0) {
       final rem = (n - 1) % 26;
-      s = String.fromCharCode(65 + rem) + s;
+      sb.writeCharCode(65 + rem);
       n = (n - 1) ~/ 26;
     }
-    return s;
+    return sb.toString().split('').reversed.join();
   }
 
   static String _escapeXml(String s) {
     return s
         .replaceAll('&', '&amp;')
-        .replaceAll(String.fromCharCode(60), '&lt;')
-        .replaceAll(String.fromCharCode(62), '&gt;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
         .replaceAll('"', '&quot;')
         .replaceAll("'", '&apos;');
   }
