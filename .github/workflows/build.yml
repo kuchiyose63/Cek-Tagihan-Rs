@@ -126,14 +126,12 @@ jobs:
 
           class MainActivity : FlutterActivity() {
               private val channelName = "com.cek_tagihan_rs/native"
+              private val sharedCookieManager = CookieManager(null, CookiePolicy.ACCEPT_ALL)
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
 
-                  if (CookieHandler.getDefault() == null) {
-                      CookieHandler.setDefault(CookieManager(null, CookiePolicy.ACCEPT_ALL))
-                  }
-
+                  CookieHandler.setDefault(sharedCookieManager)
                   val mainHandler = Handler(Looper.getMainLooper())
 
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
@@ -189,7 +187,8 @@ jobs:
               }
 
               private fun downloadExcelFromOneDriveNative(shareUrl: String): ByteArray {
-                  val deadline = System.currentTimeMillis() + 12000L
+                  CookieHandler.setDefault(sharedCookieManager)
+                  val deadline = System.currentTimeMillis() + 14000L
                   val cleanUrl = shareUrl.trim()
                   if (cleanUrl.isEmpty()) {
                       throw Exception("Link OneDrive masih kosong. Silakan atur link terlebih dahulu.")
@@ -197,13 +196,15 @@ jobs:
 
                   val candidates = LinkedHashSet<String>()
 
-                  val resolvedUrl = followRedirectsManually(cleanUrl, deadline)
-                  if (!resolvedUrl.isNullOrBlank()) {
-                      candidates.addAll(buildDirectDownloadUrls(resolvedUrl))
+                  // 1. Ikuti redirect awal untuk mendapatkan URL tujuan akhir + cookie sesi
+                  val resolvedUrl = resolveSessionAndUrl(cleanUrl, deadline)
+                  if (!resolvedUrl.isNullOrBlank() && resolvedUrl != cleanUrl) {
+                      candidates.addAll(buildOneDriveHelperUrls(resolvedUrl))
                       candidates.add(buildSharesApiUrl(resolvedUrl))
                   }
 
-                  candidates.addAll(buildDirectDownloadUrls(cleanUrl))
+                  // 2. Tambahkan variasi langsung dari URL asal
+                  candidates.addAll(buildOneDriveHelperUrls(cleanUrl))
                   candidates.add(buildSharesApiUrl(cleanUrl))
 
                   var lastError = "Server OneDrive tidak mengembalikan file Excel (.xlsx)."
@@ -211,7 +212,7 @@ jobs:
                   for (candidate in candidates) {
                       if (System.currentTimeMillis() > deadline) break
                       try {
-                          val bytes = downloadToCacheAndRead(candidate, deadline)
+                          val bytes = downloadWithSession(candidate, deadline)
                           if (isZipXlsx(bytes)) {
                               return bytes
                           }
@@ -237,37 +238,45 @@ jobs:
                   return "https://api.onedrive.com/v1.0/shares/u!$encoded/root/content"
               }
 
-              private fun buildDirectDownloadUrls(url: String): List<String> {
-                  val urls = ArrayList<String>()
-                  val lower = url.lowercase()
+              private fun buildOneDriveHelperUrls(rawUrl: String): List<String> {
+                  val list = ArrayList<String>()
+                  var url = rawUrl.trim()
 
+                  // Bersihkan parameter download ganda bila ada
+                  url = url.replace("&download=1", "").replace("?download=1&", "?").replace("?download=1", "")
+
+                  val lower = url.lowercase()
                   if (lower.contains("onedrive.live.com")) {
                       if (url.contains("edit.aspx?")) {
-                          urls.add(url.replaceFirst("edit.aspx?", "download.aspx?"))
+                          list.add(url.replaceFirst("edit.aspx?", "download.aspx?"))
                       }
                       if (url.contains("view.aspx?")) {
-                          urls.add(url.replaceFirst("view.aspx?", "download.aspx?"))
+                          list.add(url.replaceFirst("view.aspx?", "download.aspx?"))
                       }
                       if (url.contains("redir?")) {
-                          urls.add(url.replaceFirst("redir?", "download?"))
+                          list.add(url.replaceFirst("redir?", "download?"))
                       }
-                      urls.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
+                      if (url.contains("embed?")) {
+                          list.add(url.replaceFirst("embed?", "download?"))
+                      }
+                      list.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
                   } else if (lower.contains("sharepoint.com")) {
-                      urls.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
+                      list.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
                   } else if (!lower.contains("1drv.ms")) {
-                      urls.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
+                      list.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
                   }
 
-                  return urls
+                  return list
               }
 
-              private fun followRedirectsManually(startUrl: String, deadline: Long): String? {
+              private fun resolveSessionAndUrl(startUrl: String, deadline: Long): String? {
                   var current = startUrl
                   try {
                       for (hop in 0 until 8) {
                           if (System.currentTimeMillis() > deadline) break
-                          val conn = openOneDriveConnection(current)
+                          val conn = openConnectionWithCookies(current, startUrl)
                           val code = conn.responseCode
+                          storeResponseCookies(conn, current)
                           val location = conn.getHeaderField("Location")
                           conn.disconnect()
 
@@ -283,15 +292,16 @@ jobs:
                   }
               }
 
-              private fun downloadToCacheAndRead(startUrl: String, deadline: Long): ByteArray {
+              private fun downloadWithSession(startUrl: String, deadline: Long): ByteArray {
                   var current = startUrl
                   for (hop in 0 until 8) {
                       if (System.currentTimeMillis() > deadline) {
                           throw Exception("Waktu unduh habis.")
                       }
 
-                      val conn = openOneDriveConnection(current)
+                      val conn = openConnectionWithCookies(current, startUrl)
                       val code = conn.responseCode
+                      storeResponseCookies(conn, current)
 
                       if (code in listOf(301, 302, 303, 307, 308)) {
                           val location = conn.getHeaderField("Location")
@@ -332,8 +342,9 @@ jobs:
                   throw Exception("Terlalu banyak redirect pada OneDrive.")
               }
 
-              private fun openOneDriveConnection(targetUrl: String): HttpURLConnection {
-                  return (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+              private fun openConnectionWithCookies(targetUrl: String, refererUrl: String): HttpURLConnection {
+                  val urlObj = URL(targetUrl)
+                  return (urlObj.openConnection() as HttpURLConnection).apply {
                       instanceFollowRedirects = false
                       connectTimeout = 5000
                       readTimeout = 6000
@@ -343,7 +354,25 @@ jobs:
                           "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
                       )
                       setRequestProperty("Accept", "*/*")
+                      setRequestProperty("Referer", refererUrl)
+
+                      try {
+                          val cookies = sharedCookieManager.cookieStore.get(urlObj.toURI())
+                          if (cookies.isNotEmpty()) {
+                              val headerVal = cookies.joinToString("; ") { "${it.name}=${it.value}" }
+                              setRequestProperty("Cookie", headerVal)
+                          }
+                      } catch (_: Exception) {}
                   }
+              }
+
+              private fun storeResponseCookies(conn: HttpURLConnection, urlStr: String) {
+                  try {
+                      val headers = conn.headerFields
+                      if (headers != null) {
+                          sharedCookieManager.put(URL(urlStr).toURI(), headers)
+                      }
+                  } catch (_: Exception) {}
               }
 
               private fun isZipXlsx(bytes: ByteArray): Boolean {
