@@ -774,7 +774,7 @@ class BillingDbHelper {
   // ==========================================================================
   // QUERY DATA LENGKAP UNTUK KE-4 TAB
   // ==========================================================================
-  Future>> _getPhonesMap(Database db) async {
+  Future<dynamic> _getPhonesMap(Database db) async {
     final senderRows = await db.query('senders', orderBy: 'id ASC');
     final map = <String, List<String>>{};
     for (final s in senderRows) {
@@ -788,7 +788,7 @@ class BillingDbHelper {
     return map;
   }
 
-  Future> _getLatestNotesMap(Database db) async {
+  Future<dynamic> _getLatestNotesMap(Database db) async {
     final noteRows = await db.query('reseller_notes', orderBy: 'id DESC');
     final map = <String, FollowUpNote>{};
     for (final n in noteRows) {
