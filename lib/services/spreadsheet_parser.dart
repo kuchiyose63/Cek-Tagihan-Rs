@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
+import 'package:flutter/services.dart';
 import '../models/billing_models.dart';
 
 class SpreadsheetParser {
+  static const MethodChannel _nativeChannel =
+      MethodChannel('com.cek_tagihan_rs/native');
+
   // ==========================================================================
-  // UNDUH FILE .XLSX DARI ONEDRIVE (PAKSA IPv4 + PARALEL + TIMEOUT 15 DETIK)
+  // UNDUH FILE .XLSX DARI ONEDRIVE MELALUI HTTPURLCONNECTION NATIVE ANDROID
   // ==========================================================================
   static Future<Uint8List> downloadExcelFromOneDrive(String shareUrl) async {
     final cleanUrl = shareUrl.trim();
@@ -22,252 +25,20 @@ class SpreadsheetParser {
     }
 
     try {
-      return await _downloadExcelInternal(cleanUrl, uri)
-          .timeout(const Duration(seconds: 15));
+      final bytes = await _nativeChannel
+          .invokeMethod<Uint8List>('downloadOneDrive', {'url': cleanUrl})
+          .timeout(const Duration(seconds: 25));
+
+      if (bytes == null || bytes.isEmpty) {
+        throw Exception('File yang diterima dari OneDrive kosong.');
+      }
+      return bytes;
     } on TimeoutException {
       throw Exception(
-        'Koneksi ke OneDrive habis waktu (15 detik) pada jaringan saat ini.\n\n'
-        'Tips: Pastikan link OneDrive berizin "Siapa saja yang memiliki link dapat melihat", atau unduh file lewat browser lalu pakai "Impor Data Sekaligus".',
+        'Koneksi ke OneDrive habis waktu (25 detik). Periksa jaringan Anda atau gunakan "Impor Data Sekaligus".',
       );
-    }
-  }
-
-  static Future<Uint8List> _downloadExcelInternal(
-    String cleanUrl,
-    Uri initialUri,
-  ) async {
-    final candidateUrls = <String>{};
-
-    // 1. Endpoint Shares API v1.0 dari link awal
-    final base64Raw =
-        base64Url.encode(utf8.encode(cleanUrl)).replaceAll('=', '');
-    candidateUrls.add(
-      'https://api.onedrive.com/v1.0/shares/u!$base64Raw/root/content',
-    );
-    for (final u in _buildDirectDownloadCandidates(initialUri)) {
-      candidateUrls.add(u.toString());
-    }
-
-    // 2. Jika link pendek (1drv.ms), ikuti redirect cepat (maks 4 detik) untuk dapat URL penuh
-    if (initialUri.host.toLowerCase().contains('1drv.ms')) {
-      final resolved = await _resolveRedirectUri(initialUri);
-      if (resolved != null && resolved.toString() != initialUri.toString()) {
-        final resolvedB64 = base64Url
-            .encode(utf8.encode(resolved.toString()))
-            .replaceAll('=', '');
-        candidateUrls.add(
-          'https://api.onedrive.com/v1.0/shares/u!$resolvedB64/root/content',
-        );
-        for (final u in _buildDirectDownloadCandidates(resolved)) {
-          candidateUrls.add(u.toString());
-        }
-      }
-    }
-
-    // 3. Jalankan semua kandidat URL secara PARALEL — ambil yang paling cepat berhasil
-    final completer = Completer<Uint8List>();
-    final errors = <String>[];
-    int pending = candidateUrls.length;
-
-    for (final urlStr in candidateUrls) {
-      _tryDownloadSingleCandidate(Uri.parse(urlStr)).then((bytes) {
-        if (!completer.isCompleted) {
-          completer.complete(bytes);
-        }
-      }).catchError((Object err) {
-        errors.add(err.toString().replaceFirst('Exception: ', ''));
-        pending--;
-        if (pending <= 0 && !completer.isCompleted) {
-          final detail = errors.isNotEmpty
-              ? errors.first
-              : 'Server OneDrive tidak mengembalikan file Excel.';
-          completer.completeError(
-            Exception(
-              'Gagal mengunduh file Excel dari OneDrive.\n\nPenyebab: $detail',
-            ),
-          );
-        }
-      });
-    }
-
-    return completer.future;
-  }
-
-  static Future<Uint8List> _tryDownloadSingleCandidate(Uri targetUri) async {
-    final bytes = await _fetchBytesIpv4(targetUri);
-    if (_isZipXlsxBytes(bytes)) {
-      return bytes;
-    }
-    final snippet = utf8
-        .decode(bytes.take(300).toList(), allowMalformed: true)
-        .toLowerCase();
-    if (snippet.contains('<html') || snippet.contains('<!doctype')) {
-      throw Exception(
-        'OneDrive mengembalikan halaman web/login, bukan file .xlsx. Pastikan izin berbagi diset ke publik (Anyone with the link).',
-      );
-    }
-    throw Exception('Respons OneDrive bukan format Excel .xlsx yang valid.');
-  }
-
-  static HttpClient _createIpv4HttpClient() {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 7)
-      ..idleTimeout = const Duration(seconds: 5)
-      ..autoUncompress = true;
-
-    // Paksa resolusi DNS ke IPv4 agar tidak macet di rute IPv6 jaringan 4G+
-    client.connectionFactory =
-        (Uri uri, String? proxyHost, int? proxyPort) async {
-      try {
-        final addresses = await InternetAddress.lookup(
-          uri.host,
-          type: InternetAddressType.IPv4,
-        ).timeout(const Duration(seconds: 3));
-        if (addresses.isNotEmpty) {
-          return Socket.startConnect(addresses.first, uri.port);
-        }
-      } catch (_) {}
-      return Socket.startConnect(uri.host, uri.port);
-    };
-
-    return client;
-  }
-
-  static List<Uri> _buildDirectDownloadCandidates(Uri uri) {
-    final results = <Uri>[];
-    final host = uri.host.toLowerCase();
-    final str = uri.toString();
-
-    if (host.contains('sharepoint.com')) {
-      final segments = List<String>.from(uri.pathSegments);
-      if (segments.length >= 5 &&
-          segments[0].startsWith(':') &&
-          segments[2] == 'personal') {
-        final personalUser = segments[3];
-        final shareToken = segments[4];
-        results.add(
-          Uri.https(
-            uri.host,
-            '/personal/$personalUser/_layouts/15/download.aspx',
-            {'share': shareToken},
-          ),
-        );
-      }
-      final qp = Map<String, String>.from(uri.queryParameters);
-      qp['download'] = '1';
-      results.add(uri.replace(queryParameters: qp));
-    } else if (host.contains('onedrive.live.com')) {
-      if (str.contains('redir?')) {
-        results.add(Uri.parse(str.replaceFirst('redir?', 'download?')));
-      }
-      if (str.contains('view.aspx?')) {
-        results.add(Uri.parse(str.replaceFirst('view.aspx?', 'download.aspx?')));
-      }
-      if (str.contains('edit.aspx?')) {
-        results.add(Uri.parse(str.replaceFirst('edit.aspx?', 'download.aspx?')));
-      }
-      final qp = Map<String, String>.from(uri.queryParameters);
-      qp['download'] = '1';
-      results.add(uri.replace(queryParameters: qp));
-    } else {
-      final qp = Map<String, String>.from(uri.queryParameters);
-      qp['download'] = '1';
-      results.add(uri.replace(queryParameters: qp));
-    }
-
-    return results;
-  }
-
-  static Future<Uri?> _resolveRedirectUri(Uri startUri) async {
-    final client = _createIpv4HttpClient();
-    try {
-      var current = startUri;
-      for (int hop = 0; hop < 5; hop++) {
-        final req =
-            await client.getUrl(current).timeout(const Duration(seconds: 4));
-        req.followRedirects = false;
-        req.headers.set(
-          HttpHeaders.userAgentHeader,
-          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
-        );
-        final res = await req.close().timeout(const Duration(seconds: 4));
-        await res.drain<void>().timeout(const Duration(seconds: 2));
-
-        if (res.isRedirect ||
-            res.statusCode == 301 ||
-            res.statusCode == 302 ||
-            res.statusCode == 303 ||
-            res.statusCode == 307 ||
-            res.statusCode == 308) {
-          final loc = res.headers.value(HttpHeaders.locationHeader);
-          if (loc == null || loc.isEmpty) break;
-          current = current.resolve(loc);
-        } else {
-          break;
-        }
-      }
-      return current;
-    } catch (_) {
-      return null;
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  static Future<Uint8List> _fetchBytesIpv4(Uri startUri) async {
-    final client = _createIpv4HttpClient();
-    try {
-      var current = startUri;
-      final cookies = <Cookie>[];
-
-      for (int hop = 0; hop < 7; hop++) {
-        final req =
-            await client.getUrl(current).timeout(const Duration(seconds: 8));
-        req.followRedirects = false;
-        req.headers.set(
-          HttpHeaders.userAgentHeader,
-          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
-        );
-        req.headers.set(HttpHeaders.acceptHeader, '*/*');
-        if (cookies.isNotEmpty) {
-          req.cookies.addAll(cookies);
-        }
-
-        final res = await req.close().timeout(const Duration(seconds: 8));
-        cookies.addAll(res.cookies);
-
-        if (res.isRedirect ||
-            res.statusCode == 301 ||
-            res.statusCode == 302 ||
-            res.statusCode == 303 ||
-            res.statusCode == 307 ||
-            res.statusCode == 308) {
-          await res.drain<void>().timeout(const Duration(seconds: 3));
-          final loc = res.headers.value(HttpHeaders.locationHeader);
-          if (loc == null || loc.isEmpty) {
-            throw Exception('Redirect OneDrive kosong.');
-          }
-          current = current.resolve(loc);
-          continue;
-        }
-
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          await res.drain<void>().timeout(const Duration(seconds: 3));
-          throw Exception('HTTP ${res.statusCode} dari server OneDrive.');
-        }
-
-        final builder = BytesBuilder(copy: false);
-        await for (final chunk in res.timeout(const Duration(seconds: 10))) {
-          builder.add(chunk);
-          if (builder.length > 35 * 1024 * 1024) {
-            throw Exception('Ukuran file melebihi 35 MB.');
-          }
-        }
-        return builder.takeBytes();
-      }
-      throw Exception('Terlalu banyak pengalihan (redirect) pada OneDrive.');
-    } finally {
-      client.close(force: true);
+    } on PlatformException catch (e) {
+      throw Exception(e.message ?? 'Gagal mengunduh file Excel dari OneDrive.');
     }
   }
 
@@ -352,7 +123,6 @@ class SpreadsheetParser {
       }
     }
 
-    // 1. Baca sharedStrings.xml jika ada
     final sharedStrings = <String>[];
     final ssFile = fileMap['xl/sharedStrings.xml'];
     if (ssFile != null) {
@@ -370,7 +140,6 @@ class SpreadsheetParser {
       }
     }
 
-    // 2. Petakan nama sheet dari workbook.xml & workbook.xml.rels
     final relTargets = <String, String>{};
     final relsFile = fileMap['xl/_rels/workbook.xml.rels'];
     if (relsFile != null) {
@@ -420,7 +189,6 @@ class SpreadsheetParser {
       }
     }
 
-    // 3. Parse tiap worksheet XML
     final result = <String, List<List<String>>>{};
     for (final entry in sheetEntries) {
       final wsFile = fileMap[entry.value];
@@ -556,7 +324,6 @@ class SpreadsheetParser {
     final map = sheetsMap as Map<String, dynamic>;
     if (map.isEmpty) return null;
 
-    // Kumpulkan nomor HP dari sheet Pengirim jika ikut ada di workbook yang sama
     final extraPhones = <String, List<String>>{};
     for (final entry in map.entries) {
       if (entry.key.toUpperCase().contains('PENGIRIM')) {
@@ -584,7 +351,6 @@ class SpreadsheetParser {
       }
     }
 
-    // Cari marker "BELUM TUNTAS" di dalam sheet
     for (final entry in map.entries) {
       final sheetName = entry.key;
       final rows = entry.value as List<List<String>>;
@@ -612,7 +378,6 @@ class SpreadsheetParser {
         continue;
       }
 
-      // Cari baris header setelah markerRow
       int headerRowIdx = -1;
       for (int r = markerRow + 1; r < rows.length && r <= markerRow + 8; r++) {
         final slice = rows[r].skip(startCol).toList();
