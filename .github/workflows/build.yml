@@ -97,7 +97,7 @@ jobs:
             sed -i 's/applicationId = ".*"/applicationId = "com.newlabelstore.cek_tagihan_rs_onedrive"/' "$GRADLE_KTS"
           fi
 
-      - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
+            - name: Suntikkan Native OneDrive Downloader ke MainActivity.kt
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
@@ -111,10 +111,16 @@ jobs:
             echo "$PKG_LINE"
             cat << 'EOF'
 
+          import android.annotation.SuppressLint
           import android.os.Build
           import android.os.Handler
           import android.os.Looper
           import android.util.Base64
+          import android.webkit.CookieManager as WebCookieManager
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
@@ -124,6 +130,9 @@ jobs:
           import java.net.CookiePolicy
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicReference
 
           class MainActivity : FlutterActivity() {
               private val channelName = "com.cek_tagihan_rs/native"
@@ -144,7 +153,7 @@ jobs:
                                   val url = call.argument<String>("url") ?: ""
                                   Thread {
                                       try {
-                                          val bytes = downloadExcelFromOneDriveNative(url)
+                                          val bytes = downloadExcelFromOneDriveNative(url, mainHandler)
                                           mainHandler.post { result.success(bytes) }
                                       } catch (e: Exception) {
                                           mainHandler.post {
@@ -189,47 +198,153 @@ jobs:
                       }
               }
 
-              private fun downloadExcelFromOneDriveNative(shareUrl: String): ByteArray {
+              private fun downloadExcelFromOneDriveNative(
+                  shareUrl: String,
+                  mainHandler: Handler
+              ): ByteArray {
                   val cleanUrl = shareUrl.trim()
                   if (cleanUrl.isEmpty()) {
                       throw Exception("Link OneDrive masih kosong. Silakan atur link terlebih dahulu.")
                   }
 
-                  val candidates = LinkedHashSet<String>()
-                  candidates.add(buildSharesApiUrl(cleanUrl))
+                  // Jalur 1: Coba API Shares v1.0 langsung (cepat < 2 detik jika link mendukung)
+                  try {
+                      val apiBytes = fetchBytesWithRedirects(buildSharesApiUrl(cleanUrl))
+                      if (isZipXlsx(apiBytes)) return apiBytes
+                  } catch (_: Exception) {}
 
-                  if (!cleanUrl.contains("1drv.ms", ignoreCase = true)) {
-                      candidates.addAll(buildDirectDownloadVariants(cleanUrl))
-                  } else {
-                      val resolved = resolveRedirectOnly(cleanUrl)
-                      if (!resolved.isNullOrBlank() && resolved != cleanUrl) {
-                          candidates.add(buildSharesApiUrl(resolved))
-                          candidates.addAll(buildDirectDownloadVariants(resolved))
+                  // Jalur 2: Buka halaman OneDrive via WebView latar belakang & tangkap URL download asli
+                  return downloadViaHiddenWebView(cleanUrl, mainHandler)
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun downloadViaHiddenWebView(
+                  shareUrl: String,
+                  mainHandler: Handler
+              ): ByteArray {
+                  val latch = CountDownLatch(1)
+                  val capturedDownloadUrl = AtomicReference<String?>(null)
+                  val capturedCookie = AtomicReference<String?>(null)
+                  val capturedUserAgent = AtomicReference<String?>(null)
+                  val webViewRef = AtomicReference<WebView?>(null)
+
+                  mainHandler.post {
+                      try {
+                          val webView = WebView(this)
+                          webViewRef.set(webView)
+                          val cookieMgr = WebCookieManager.getInstance()
+                          cookieMgr.setAcceptCookie(true)
+                          cookieMgr.setAcceptThirdPartyCookies(webView, true)
+
+                          webView.settings.apply {
+                              javaScriptEnabled = true
+                              domStorageEnabled = true
+                              loadsImagesAutomatically = false
+                              blockNetworkImage = true
+                              cacheMode = WebSettings.LOAD_NO_CACHE
+                          }
+                          capturedUserAgent.set(webView.settings.userAgentString)
+
+                          webView.setDownloadListener { dlUrl, userAgent, _, _, _ ->
+                              if (!dlUrl.isNullOrBlank()) {
+                                  capturedDownloadUrl.set(dlUrl)
+                                  capturedUserAgent.set(userAgent)
+                                  capturedCookie.set(cookieMgr.getCookie(dlUrl) ?: cookieMgr.getCookie(shareUrl))
+                                  latch.countDown()
+                              }
+                          }
+
+                          webView.webViewClient = object : WebViewClient() {
+                              override fun shouldOverrideUrlLoading(
+                                  view: WebView?,
+                                  request: WebResourceRequest?
+                              ): Boolean {
+                                  val nextUrl = request?.url?.toString() ?: return false
+                                  val low = nextUrl.lowercase()
+                                  if (low.contains("download.aspx") ||
+                                      low.contains("/download?") ||
+                                      low.contains("root/content") ||
+                                      low.endsWith(".xlsx")
+                                  ) {
+                                      capturedDownloadUrl.set(nextUrl)
+                                      capturedCookie.set(cookieMgr.getCookie(nextUrl) ?: cookieMgr.getCookie(shareUrl))
+                                      latch.countDown()
+                                      return true
+                                  }
+                                  return false
+                              }
+
+                              override fun onPageFinished(view: WebView?, url: String?) {
+                                  val current = url ?: return
+                                  val low = current.lowercase()
+
+                                  // Jika sudah masuk ke onedrive.live.com, coba alihkan ke URL download langsung
+                                  if (low.contains("onedrive.live.com") && !low.contains("download")) {
+                                      val directUrl = when {
+                                          current.contains("edit.aspx?") -> current.replaceFirst("edit.aspx?", "download.aspx?")
+                                          current.contains("view.aspx?") -> current.replaceFirst("view.aspx?", "download.aspx?")
+                                          current.contains("redir?") -> current.replaceFirst("redir?", "download?")
+                                          current.contains("?") -> "$current&download=1"
+                                          else -> "$current?download=1"
+                                      }
+                                      view?.loadUrl(directUrl)
+                                      return
+                                  }
+
+                                  // Atau klik otomatis tombol Download di halaman viewer OneDrive
+                                  view?.evaluateJavascript(
+                                      """
+                                      (function() {
+                                        var btns = document.querySelectorAll('button, a, [role="menuitem"]');
+                                        for (var i = 0; i < btns.length; i++) {
+                                          var txt = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').toLowerCase();
+                                          if (txt === 'download' || txt === 'unduh' || txt.indexOf('download') !== -1) {
+                                            btns[i].click();
+                                            return 'clicked';
+                                          }
+                                        }
+                                        return 'none';
+                                      })();
+                                      """.trimIndent(),
+                                      null
+                                  )
+                              }
+                          }
+
+                          webView.loadUrl(shareUrl)
+                      } catch (_: Exception) {
+                          latch.countDown()
                       }
                   }
 
-                  var lastError = "Server OneDrive tidak merespons atau akses ditolak."
+                  latch.await(16, TimeUnit.SECONDS)
 
-                  for (candidate in candidates) {
-                      try {
-                          val bytes = fetchBytesWithRedirects(candidate)
-                          if (isZipXlsx(bytes)) {
-                              return bytes
-                          }
-                          val preview = String(bytes, 0, minOf(bytes.size, 300), Charsets.UTF_8).lowercase()
-                          lastError = if (preview.contains("<html") || preview.contains("<!doctype")) {
-                              "OneDrive mengembalikan halaman web/login, bukan file Excel (.xlsx). Pastikan izin berbagi diset ke 'Siapa saja yang memiliki link dapat melihat' (Anyone with the link)."
-                          } else {
-                              "File yang diunduh bukan format Excel .xlsx yang valid."
-                          }
-                      } catch (e: Exception) {
-                          lastError = e.message ?: "Koneksi ke OneDrive terputus."
+                  val dlUrl = capturedDownloadUrl.get()
+                  val cookie = capturedCookie.get()
+                  val ua = capturedUserAgent.get()
+
+                  mainHandler.post {
+                      webViewRef.get()?.apply {
+                          stopLoading()
+                          destroy()
                       }
+                  }
+
+                  if (dlUrl.isNullOrBlank()) {
+                      throw Exception(
+                          "OneDrive tidak memicu unduhan otomatis (kemungkinan meminta login atau format link khusus).\n\n" +
+                              "Cara tercepat: Unduh file .xlsx lewat browser HP lalu ketuk 'Impor Data Sekaligus'."
+                      )
+                  }
+
+                  val bytes = fetchBytesWithRedirects(dlUrl, cookie, ua)
+                  if (isZipXlsx(bytes)) {
+                      return bytes
                   }
 
                   throw Exception(
-                      "Gagal mengunduh file Excel dari OneDrive.\n\nPenyebab: $lastError\n\n" +
-                          "Alternatif cepat: Unduh file .xlsx lewat browser HP lalu gunakan tombol 'Impor Data Sekaligus'."
+                      "File yang diunduh dari OneDrive bukan format Excel .xlsx yang valid.\n\n" +
+                          "Pastikan file di OneDrive berekstensi .xlsx dan izin berbagi diset ke 'Siapa saja yang memiliki link dapat melihat'."
                   )
               }
 
@@ -241,71 +356,26 @@ jobs:
                   return "https://api.onedrive.com/v1.0/shares/u!$encoded/root/content"
               }
 
-              private fun buildDirectDownloadVariants(url: String): List<String> {
-                  val list = ArrayList<String>()
-                  val lower = url.lowercase()
-
-                  if (lower.contains("onedrive.live.com")) {
-                      if (url.contains("edit.aspx?")) {
-                          list.add(url.replaceFirst("edit.aspx?", "download.aspx?"))
-                      }
-                      if (url.contains("view.aspx?")) {
-                          list.add(url.replaceFirst("view.aspx?", "download.aspx?"))
-                      }
-                      if (url.contains("redir?")) {
-                          list.add(url.replaceFirst("redir?", "download?"))
-                      }
-                      list.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
-                  } else if (lower.contains("sharepoint.com")) {
-                      list.add(if (url.contains("?")) "$url&download=1" else "$url?download=1")
-                  }
-
-                  return list
-              }
-
-              private fun resolveRedirectOnly(startUrl: String): String? {
+              private fun fetchBytesWithRedirects(
+                  startUrl: String,
+                  extraCookie: String? = null,
+                  customUserAgent: String? = null
+              ): ByteArray {
                   var current = startUrl
-                  try {
-                      for (hop in 0 until 6) {
-                          val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                              instanceFollowRedirects = false
-                              connectTimeout = 8000
-                              readTimeout = 8000
-                              requestMethod = "GET"
-                              setRequestProperty(
-                                  "User-Agent",
-                                  "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
-                              )
-                          }
-                          val code = conn.responseCode
-                          val loc = conn.getHeaderField("Location")
-                          conn.disconnect()
+                  val ua = customUserAgent
+                      ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
 
-                          if (code in listOf(301, 302, 303, 307, 308) && !loc.isNullOrBlank()) {
-                              current = URL(URL(current), loc).toString()
-                          } else {
-                              break
-                          }
-                      }
-                      return current
-                  } catch (_: Exception) {
-                      return null
-                  }
-              }
-
-              private fun fetchBytesWithRedirects(startUrl: String): ByteArray {
-                  var current = startUrl
                   for (hop in 0 until 8) {
                       val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                           instanceFollowRedirects = false
                           connectTimeout = 10000
                           readTimeout = 12000
                           requestMethod = "GET"
-                          setRequestProperty(
-                              "User-Agent",
-                              "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
-                          )
+                          setRequestProperty("User-Agent", ua)
                           setRequestProperty("Accept", "*/*")
+                          if (!extraCookie.isNullOrBlank()) {
+                              setRequestProperty("Cookie", extraCookie)
+                          }
                       }
 
                       val code = conn.responseCode
@@ -353,6 +423,7 @@ jobs:
           }
           EOF
           } > "$MAIN_KT"
+
 
       - name: Unduh Dependensi & Build APK Release
         run: |
