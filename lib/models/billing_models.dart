@@ -1,5 +1,4 @@
-const String kDefaultOneDriveUrl =
-    'https://1drv.ms/x/c/1dad02d2a57f3e53/IQB7c0jDcuZcRrDN-KQv-fG_AVaq4_ye-K0N5imLnxwBXv0?e=PrrPJY';
+const String kDefaultOneDriveUrl = '';
 
 String formatRupiah(int amount) {
   final isNeg = amount < 0;
