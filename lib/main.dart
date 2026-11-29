@@ -1,3 +1,4 @@
+import 'services/build_info.dart';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
